@@ -5,7 +5,7 @@ compatibility_date = "2025-11-01"
 workers_dev = true
 
 routes = [
-  { pattern = "amphora-cache.512.pub", custom_domain = true }
+  { pattern = "cache.amphora.build", custom_domain = true }
 ]
 
 [[r2_buckets]]

@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       FOSSILIZE_COMMIT: 556da9ff7d7616704dda515756219ab1dab693ec
-      AMPHORA_CACHE_URL: https://amphora-cache.512.pub
+      AMPHORA_CACHE_URL: https://cache.amphora.build
     steps:
       - uses: actions/checkout@v4
 

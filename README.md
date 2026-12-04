@@ -1,11 +1,11 @@
 # amphora-cache
 
-Cloudflare Worker + R2 + GitHub Actions crowdsourced shader cache pool for [Amphora](https://github.com/amphora-dev/amphora).
+Cloudflare Worker + R2 + GitHub Actions crowdsourced shader cache pool for [Amphora](https://github.com/amphora-build/amphora).
 
 ## Architecture
 
 - **Cloudflare R2 (`amphora-cache`)**: stores merged GPU-agnostic Fossilize `.foz` pipeline databases (`pool/foz/<bucket>/<gameId>.foz`), per-game metadata, per-bucket `index.json`, and incoming user uploads (`inbox/foz/<bucket>/<gameId>/<sha256>.foz`).
-- **Cloudflare Worker (`https://amphora-cache.512.pub`)**:
+- **Cloudflare Worker (`https://cache.amphora.build`)**:
   - `GET /v1/foz/:bucket/index.json` — bucket catalog
   - `GET /v1/foz/:bucket/:gameId.meta.json` — latest pool SHA-256, size, and update timestamp
   - `GET /v1/foz/:bucket/:gameId.foz` — stream merged `.foz` (up to 256 MiB per game pool; `ETag` / `304`, `X-Content-Sha256`)
