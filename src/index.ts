@@ -1,6 +1,8 @@
 export interface Env {
   CACHE_BUCKET: R2Bucket;
   MERGE_TOKEN?: string;
+  REMOTE_DISABLED?: string;
+  SUBMIT_DISABLED?: string;
 }
 
 export interface PoolMeta {
@@ -81,6 +83,24 @@ function sanitizeHeader(val: string | null, maxLen = 96): string | undefined {
   return clean.length > 0 ? clean : undefined;
 }
 
+function isFlagEnabled(val: string | undefined): boolean {
+  return val?.trim().toLowerCase() === "true" || val?.trim() === "1";
+}
+
+function logEvent(request: Request, startedAt: number, fields: Record<string, unknown>): void {
+  const cf = (request as Request & { cf?: { country?: string; colo?: string } }).cf;
+  const entry: Record<string, unknown> = {
+    ts: new Date().toISOString(),
+    method: request.method,
+    path: new URL(request.url).pathname,
+    durationMs: Date.now() - startedAt,
+    ...(cf?.country ? { country: cf.country } : {}),
+    ...(cf?.colo ? { colo: cf.colo } : {}),
+    ...fields,
+  };
+  console.log(JSON.stringify(entry));
+}
+
 function requireMergeAuth(request: Request, env: Env): Response | null {
   const expected = env.MERGE_TOKEN?.trim();
   if (!expected) {
@@ -116,15 +136,18 @@ async function checkRateLimit(request: Request): Promise<boolean> {
 }
 
 export async function handleRequest(request: Request, env: Env): Promise<Response> {
+  const startedAt = Date.now();
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
 
   if (method === "GET" && (path === "/" || path === "/health")) {
-    return json({
+    const res = json({
       ok: true,
       service: "amphora-cache",
       version: 1,
+      remoteDisabled: isFlagEnabled(env.REMOTE_DISABLED),
+      submitDisabled: isFlagEnabled(env.SUBMIT_DISABLED),
       endpoints: {
         index: "/v1/foz/:bucket/index.json",
         meta: "/v1/foz/:bucket/:gameId.meta.json",
@@ -132,16 +155,28 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         submit: "POST /v1/foz/:bucket/:gameId/submit",
       },
     });
+    logEvent(request, startedAt, { event: "health", status: 200 });
+    return res;
+  }
+
+  // Server-side kill switch for all public /v1/* endpoints
+  if (path.startsWith("/v1/") && isFlagEnabled(env.REMOTE_DISABLED)) {
+    logEvent(request, startedAt, { event: "remote_disabled", status: 503 });
+    return json({ error: "remote cache disabled" }, 503, { "Cache-Control": "no-store" });
   }
 
   // Public GET /v1/foz/:bucket/index.json
   const indexMatch = path.match(/^\/v1\/foz\/([^/]+)\/index\.json$/);
   if (indexMatch && (method === "GET" || method === "HEAD")) {
     const bucket = indexMatch[1];
-    if (!BUCKET_RE.test(bucket)) return json({ error: "invalid bucket" }, 400);
+    if (!BUCKET_RE.test(bucket)) {
+      logEvent(request, startedAt, { event: "index", bucket, status: 400, reason: "invalid_bucket" });
+      return json({ error: "invalid bucket" }, 400);
+    }
     const obj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/index.json`);
     if (!obj) {
       const empty: BucketIndex = { format: 1, bucket, updatedAt: new Date(0).toISOString(), games: {} };
+      logEvent(request, startedAt, { event: "index", bucket, status: 200, hit: false });
       return json(empty, 200, { "Cache-Control": "public, max-age=60, s-maxage=120" });
     }
     const headers: Record<string, string> = {
@@ -150,8 +185,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       ETag: obj.httpEtag,
     };
     if (request.headers.get("If-None-Match") === obj.httpEtag) {
+      logEvent(request, startedAt, { event: "index", bucket, status: 304, hit: true });
       return new Response(null, { status: 304, headers });
     }
+    logEvent(request, startedAt, { event: "index", bucket, status: 200, hit: true, bytes: obj.size });
     return new Response(method === "HEAD" ? null : obj.body, { status: 200, headers });
   }
 
@@ -160,18 +197,31 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   if (metaMatch && (method === "GET" || method === "HEAD")) {
     const [, bucket, gameId] = metaMatch;
     if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+      logEvent(request, startedAt, { event: "meta", bucket, gameId, status: 400, reason: "invalid_params" });
       return json({ error: "invalid bucket or gameId" }, 400);
     }
     const obj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
-    if (!obj) return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    if (!obj) {
+      logEvent(request, startedAt, { event: "meta", bucket, gameId: gameId.slice(0, 16), status: 404, hit: false });
+      return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    }
     const headers: Record<string, string> = {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "public, max-age=60, s-maxage=300",
       ETag: obj.httpEtag,
     };
     if (request.headers.get("If-None-Match") === obj.httpEtag) {
+      logEvent(request, startedAt, { event: "meta", bucket, gameId: gameId.slice(0, 16), status: 304, hit: true });
       return new Response(null, { status: 304, headers });
     }
+    logEvent(request, startedAt, {
+      event: "meta",
+      bucket,
+      gameId: gameId.slice(0, 16),
+      status: 200,
+      hit: true,
+      bytes: obj.size,
+    });
     return new Response(method === "HEAD" ? null : obj.body, { status: 200, headers });
   }
 
@@ -180,11 +230,15 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   if (fozMatch && (method === "GET" || method === "HEAD")) {
     const [, bucket, gameId] = fozMatch;
     if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+      logEvent(request, startedAt, { event: "download", bucket, gameId, status: 400, reason: "invalid_params" });
       return json({ error: "invalid bucket or gameId" }, 400);
     }
     const key = `pool/foz/${bucket}/${gameId}.foz`;
     const obj = method === "HEAD" ? await env.CACHE_BUCKET.head(key) : await env.CACHE_BUCKET.get(key);
-    if (!obj) return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    if (!obj) {
+      logEvent(request, startedAt, { event: "download", bucket, gameId: gameId.slice(0, 16), status: 404, hit: false });
+      return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    }
     const sha = obj.customMetadata?.sha256;
     const etag = sha ? `"${sha}"` : obj.httpEtag;
     const headers: Record<string, string> = {
@@ -195,9 +249,25 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     };
     if (sha) headers["X-Content-Sha256"] = sha;
     if (request.headers.get("If-None-Match") === etag) {
+      logEvent(request, startedAt, {
+        event: "download",
+        bucket,
+        gameId: gameId.slice(0, 16),
+        status: 304,
+        sha256: sha?.slice(0, 12),
+      });
       return new Response(null, { status: 304, headers });
     }
     const body = method === "HEAD" ? null : (obj as R2ObjectBody).body;
+    logEvent(request, startedAt, {
+      event: "download",
+      bucket,
+      gameId: gameId.slice(0, 16),
+      status: 200,
+      bytes: obj.size,
+      sha256: sha?.slice(0, 12),
+      exeName: obj.customMetadata?.exeName,
+    });
     return new Response(body, { status: 200, headers });
   }
 
@@ -205,34 +275,60 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   const submitMatch = path.match(/^\/v1\/foz\/([^/]+)\/([^/]+)\/submit$/);
   if (submitMatch && method === "POST") {
     const [, bucket, gameId] = submitMatch;
+    if (isFlagEnabled(env.SUBMIT_DISABLED)) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId: gameId.slice(0, 16), status: 503, reason: "submit_disabled" });
+      return json({ error: "submissions paused" }, 503, { "Cache-Control": "no-store" });
+    }
     if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId, status: 400, reason: "invalid_params" });
       return json({ error: "invalid bucket or gameId" }, 400);
     }
     const allowed = await checkRateLimit(request);
-    if (!allowed) return json({ error: "rate limit exceeded" }, 429);
+    if (!allowed) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId: gameId.slice(0, 16), status: 429, reason: "rate_limited" });
+      return json({ error: "rate limit exceeded" }, 429);
+    }
 
     const declaredLen = Number(request.headers.get("Content-Length") ?? "0");
     if (declaredLen > MAX_SUBMIT_BYTES) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId: gameId.slice(0, 16), status: 413, bytes: declaredLen, reason: "too_large" });
       return json({ error: "payload too large", maxBytes: MAX_SUBMIT_BYTES }, 413);
     }
 
     const bytes = new Uint8Array(await request.arrayBuffer());
     if (bytes.byteLength < MIN_FOZ_BYTES) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId: gameId.slice(0, 16), status: 400, bytes: bytes.byteLength, reason: "too_small" });
       return json({ error: "payload too small" }, 400);
     }
     if (bytes.byteLength > MAX_SUBMIT_BYTES) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId: gameId.slice(0, 16), status: 413, bytes: bytes.byteLength, reason: "too_large" });
       return json({ error: "payload too large", maxBytes: MAX_SUBMIT_BYTES }, 413);
     }
     if (!hasFozMagic(bytes)) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId: gameId.slice(0, 16), status: 400, bytes: bytes.byteLength, reason: "bad_magic" });
       return json({ error: "invalid fossilize archive header" }, 400);
     }
 
+    const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
+    const gpu = sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
+    const runtime = sanitizeHeader(request.headers.get("X-Amphora-Runtime"));
     const sha = await sha256Hex(bytes);
     // Dedupe against existing published pool
     const poolMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
     if (poolMetaObj) {
       const meta = (await poolMetaObj.json()) as Partial<PoolMeta>;
       if (meta.sha256 === sha) {
+        logEvent(request, startedAt, {
+          event: "submit",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: 200,
+          result: "duplicate_pool",
+          bytes: bytes.byteLength,
+          sha256: sha.slice(0, 12),
+          exeName,
+          gpu,
+        });
         return json({ status: "duplicate", sha256: sha, size: bytes.byteLength }, 200);
       }
     }
@@ -241,11 +337,23 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     const inboxKey = `${inboxPrefix}${sha}.foz`;
     const existingInbox = await env.CACHE_BUCKET.head(inboxKey);
     if (existingInbox) {
+      logEvent(request, startedAt, {
+        event: "submit",
+        bucket,
+        gameId: gameId.slice(0, 16),
+        status: 200,
+        result: "duplicate_inbox",
+        bytes: bytes.byteLength,
+        sha256: sha.slice(0, 12),
+        exeName,
+        gpu,
+      });
       return json({ status: "duplicate", sha256: sha, size: bytes.byteLength }, 200);
     }
 
     const pending = await env.CACHE_BUCKET.list({ prefix: inboxPrefix, limit: MAX_INBOX_PER_GAME });
     if (pending.objects.length >= MAX_INBOX_PER_GAME) {
+      logEvent(request, startedAt, { event: "submit", bucket, gameId: gameId.slice(0, 16), status: 429, reason: "inbox_full" });
       return json({ error: "game inbox full, try later" }, 429);
     }
 
@@ -254,9 +362,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       size: String(bytes.byteLength),
       submittedAt: new Date().toISOString(),
     };
-    const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
-    const gpu = sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
-    const runtime = sanitizeHeader(request.headers.get("X-Amphora-Runtime"));
     if (exeName) customMetadata.exeName = exeName;
     if (gpu) customMetadata.gpu = gpu;
     if (runtime) customMetadata.runtime = runtime;
@@ -265,13 +370,44 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       httpMetadata: { contentType: "application/octet-stream" },
       customMetadata,
     });
+    logEvent(request, startedAt, {
+      event: "submit",
+      bucket,
+      gameId: gameId.slice(0, 16),
+      status: 202,
+      result: "accepted",
+      bytes: bytes.byteLength,
+      sha256: sha.slice(0, 12),
+      exeName,
+      gpu,
+      runtime,
+    });
     return json({ status: "accepted", sha256: sha, size: bytes.byteLength }, 202);
   }
 
   // Internal merger routes (protected by Bearer MERGE_TOKEN)
   if (path.startsWith("/internal/")) {
     const authErr = requireMergeAuth(request, env);
-    if (authErr) return authErr;
+    if (authErr) {
+      logEvent(request, startedAt, { event: "internal_auth_denied", status: authErr.status });
+      return authErr;
+    }
+
+    if (method === "GET" && path === "/internal/stats") {
+      const poolPage = await env.CACHE_BUCKET.list({ prefix: "pool/foz/", limit: 1000 });
+      const inboxPage = await env.CACHE_BUCKET.list({ prefix: "inbox/foz/", limit: 1000 });
+      const poolFoz = poolPage.objects.filter((o) => o.key.endsWith(".foz"));
+      const stats = {
+        poolGames: poolFoz.length,
+        poolBytes: poolFoz.reduce((acc, o) => acc + o.size, 0),
+        pendingInbox: inboxPage.objects.length,
+        pendingInboxBytes: inboxPage.objects.reduce((acc, o) => acc + o.size, 0),
+        remoteDisabled: isFlagEnabled(env.REMOTE_DISABLED),
+        submitDisabled: isFlagEnabled(env.SUBMIT_DISABLED),
+      };
+      logEvent(request, startedAt, { event: "internal_stats", status: 200, ...stats });
+      return json(stats);
+    }
 
     if (method === "GET" && path === "/internal/inbox") {
       const prefix = url.searchParams.get("prefix") ?? "inbox/foz/";

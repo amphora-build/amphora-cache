@@ -11,3 +11,18 @@ routes = [
 [[r2_buckets]]
 binding = "CACHE_BUCKET"
 bucket_name = "amphora-cache"
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[vars]
+# Flip to "true" in Cloudflare Dashboard (or here) to pause uploads or disable the entire remote service immediately.
+REMOTE_DISABLED = "false"
+SUBMIT_DISABLED = "false"

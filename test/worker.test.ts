@@ -236,4 +236,40 @@ test("internal merger auth, pool publish, index, download, and 304 ETag", async 
     env,
   );
   assert.equal(notMod.status, 304);
+
+  // /internal/stats reports pool count and bytes
+  const statsRes = await handleRequest(
+    new Request("https://cache.test/internal/stats", {
+      headers: { Authorization: "Bearer test-merge-secret" },
+    }),
+    env,
+  );
+  assert.equal(statsRes.status, 200);
+  const stats = (await statsRes.json()) as { poolGames: number; poolBytes: number; pendingInbox: number };
+  assert.equal(stats.poolGames, 1);
+  assert.equal(stats.poolBytes, 512);
+  assert.equal(stats.pendingInbox, 0);
+});
+
+test("REMOTE_DISABLED and SUBMIT_DISABLED server kill switches", async () => {
+  const r2 = new MemoryR2();
+  const foz = makeFakeFoz(3, 128);
+
+  const disabledEnv = { ...makeEnv(r2), REMOTE_DISABLED: "true" };
+  const r1 = await handleRequest(new Request(`https://cache.test/v1/foz/${BUCKET}/index.json`), disabledEnv);
+  assert.equal(r1.status, 503);
+  const r2Res = await handleRequest(
+    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, { method: "POST", body: foz }),
+    disabledEnv,
+  );
+  assert.equal(r2Res.status, 503);
+
+  const submitOffEnv = { ...makeEnv(r2), SUBMIT_DISABLED: "true" };
+  const idx = await handleRequest(new Request(`https://cache.test/v1/foz/${BUCKET}/index.json`), submitOffEnv);
+  assert.equal(idx.status, 200);
+  const sub = await handleRequest(
+    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, { method: "POST", body: foz }),
+    submitOffEnv,
+  );
+  assert.equal(sub.status, 503);
 });
