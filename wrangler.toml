@@ -1,0 +1,13 @@
+name = "amphora-cache"
+account_id = "7f88f6e3631fd4d4b6a8ef5e2771a1a9"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+workers_dev = true
+
+routes = [
+  { pattern = "amphora-cache.512.pub", custom_domain = true }
+]
+
+[[r2_buckets]]
+binding = "CACHE_BUCKET"
+bucket_name = "amphora-cache"

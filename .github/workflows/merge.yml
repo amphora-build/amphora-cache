@@ -1,0 +1,54 @@
+name: Merge Fossilize Inbox
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: merge-fossilize-inbox
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    env:
+      FOSSILIZE_COMMIT: 556da9ff7d7616704dda515756219ab1dab693ec
+      AMPHORA_CACHE_URL: https://amphora-cache.512.pub
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached Fossilize CLI tools
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: .tools/bin
+          key: fossilize-tools-${{ runner.os }}-${{ env.FOSSILIZE_COMMIT }}
+
+      - name: Build fossilize-merge-db and fossilize-list
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build
+          git clone --depth 1 https://github.com/ValveSoftware/Fossilize.git /tmp/fossilize
+          cd /tmp/fossilize
+          git fetch --depth 1 origin "$FOSSILIZE_COMMIT"
+          git checkout "$FOSSILIZE_COMMIT"
+          git submodule update --init --depth 1
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFOSSILIZE_TESTS=OFF \
+            -DFOSSILIZE_VULKAN_LAYER=OFF \
+            -DFOSSILIZE_REPLAYER_SPIRV_VAL=OFF \
+            -DFOSSILIZE_CLI_TOOLS=ON
+          cmake --build build --target fossilize-merge-db fossilize-list -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/.tools/bin"
+          cp build/cli/fossilize-merge-db build/cli/fossilize-list "$GITHUB_WORKSPACE/.tools/bin/"
+
+      - name: Merge pending R2 inbox into pools
+        env:
+          MERGE_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          FOSSILIZE_MERGE_DB: ${{ github.workspace }}/.tools/bin/fossilize-merge-db
+          FOSSILIZE_LIST: ${{ github.workspace }}/.tools/bin/fossilize-list
+        run: python3 scripts/merge-inbox.py

@@ -1,0 +1,385 @@
+export interface Env {
+  CACHE_BUCKET: R2Bucket;
+  MERGE_TOKEN?: string;
+}
+
+export interface PoolMeta {
+  gameId: string;
+  bucket: string;
+  sha256: string;
+  size: number;
+  updatedAt: string;
+  submissions: number;
+  exeName?: string;
+}
+
+export interface BucketIndex {
+  format: 1;
+  bucket: string;
+  updatedAt: string;
+  games: Record<
+    string,
+    {
+      sha256: string;
+      size: number;
+      updatedAt: string;
+      exeName?: string;
+    }
+  >;
+}
+
+// Valve Fossilize archive magic: 0x81 "FOSSILIZEDB" (12 bytes) + 4-byte version.
+const FOZ_MAGIC = new Uint8Array([
+  0x81, 0x46, 0x4f, 0x53, 0x53, 0x49, 0x4c, 0x49, 0x5a, 0x45, 0x44, 0x42,
+]);
+const MIN_FOZ_BYTES = 64;
+const MAX_SUBMIT_BYTES = 20 * 1024 * 1024; // 20 MiB per incremental upload
+const MAX_POOL_BYTES = 100 * 1024 * 1024; // 100 MiB merged pool cap
+const MAX_INBOX_PER_GAME = 50;
+const RATE_LIMIT_PER_HOUR = 30;
+
+const BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
+const GAME_ID_RE = /^[0-9a-f]{16,64}$/;
+
+export function hasFozMagic(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < FOZ_MAGIC.length + 4) return false;
+  for (let i = 0; i < FOZ_MAGIC.length; i++) {
+    if (bytes[i] !== FOZ_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+export async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...extraHeaders,
+    },
+  });
+}
+
+function sanitizeHeader(val: string | null, maxLen = 96): string | undefined {
+  if (!val) return undefined;
+  const clean = val.replace(/[^\x20-\x7e]/g, "").trim().slice(0, maxLen);
+  return clean.length > 0 ? clean : undefined;
+}
+
+function requireMergeAuth(request: Request, env: Env): Response | null {
+  const expected = env.MERGE_TOKEN?.trim();
+  if (!expected) {
+    return json({ error: "merger auth not configured" }, 503);
+  }
+  const auth = request.headers.get("Authorization") ?? "";
+  if (!auth.startsWith("Bearer ")) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  const provided = auth.slice("Bearer ".length).trim();
+  if (!timingSafeEqual(provided, expected)) {
+    return json({ error: "forbidden" }, 403);
+  }
+  return null;
+}
+
+async function checkRateLimit(request: Request): Promise<boolean> {
+  if (typeof caches === "undefined" || !("default" in caches)) return true;
+  const ip = request.headers.get("CF-Connecting-IP") ?? "local";
+  const hourBucket = Math.floor(Date.now() / 3_600_000);
+  const cacheKey = new Request(`https://ratelimit.internal/${encodeURIComponent(ip)}/${hourBucket}`);
+  const cache = caches.default;
+  const hit = await cache.match(cacheKey);
+  const count = hit ? Number(await hit.text()) || 0 : 0;
+  if (count >= RATE_LIMIT_PER_HOUR) return false;
+  await cache.put(
+    cacheKey,
+    new Response(String(count + 1), {
+      headers: { "Cache-Control": "public, max-age=3600" },
+    }),
+  );
+  return true;
+}
+
+export async function handleRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method;
+
+  if (method === "GET" && (path === "/" || path === "/health")) {
+    return json({
+      ok: true,
+      service: "amphora-cache",
+      version: 1,
+      endpoints: {
+        index: "/v1/foz/:bucket/index.json",
+        meta: "/v1/foz/:bucket/:gameId.meta.json",
+        download: "/v1/foz/:bucket/:gameId.foz",
+        submit: "POST /v1/foz/:bucket/:gameId/submit",
+      },
+    });
+  }
+
+  // Public GET /v1/foz/:bucket/index.json
+  const indexMatch = path.match(/^\/v1\/foz\/([^/]+)\/index\.json$/);
+  if (indexMatch && (method === "GET" || method === "HEAD")) {
+    const bucket = indexMatch[1];
+    if (!BUCKET_RE.test(bucket)) return json({ error: "invalid bucket" }, 400);
+    const obj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/index.json`);
+    if (!obj) {
+      const empty: BucketIndex = { format: 1, bucket, updatedAt: new Date(0).toISOString(), games: {} };
+      return json(empty, 200, { "Cache-Control": "public, max-age=60, s-maxage=120" });
+    }
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=60, s-maxage=300",
+      ETag: obj.httpEtag,
+    };
+    if (request.headers.get("If-None-Match") === obj.httpEtag) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(method === "HEAD" ? null : obj.body, { status: 200, headers });
+  }
+
+  // Public GET /v1/foz/:bucket/:gameId.meta.json
+  const metaMatch = path.match(/^\/v1\/foz\/([^/]+)\/([^/]+)\.meta\.json$/);
+  if (metaMatch && (method === "GET" || method === "HEAD")) {
+    const [, bucket, gameId] = metaMatch;
+    if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+      return json({ error: "invalid bucket or gameId" }, 400);
+    }
+    const obj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
+    if (!obj) return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=60, s-maxage=300",
+      ETag: obj.httpEtag,
+    };
+    if (request.headers.get("If-None-Match") === obj.httpEtag) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(method === "HEAD" ? null : obj.body, { status: 200, headers });
+  }
+
+  // Public GET/HEAD /v1/foz/:bucket/:gameId.foz
+  const fozMatch = path.match(/^\/v1\/foz\/([^/]+)\/([^/]+)\.foz$/);
+  if (fozMatch && (method === "GET" || method === "HEAD")) {
+    const [, bucket, gameId] = fozMatch;
+    if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+      return json({ error: "invalid bucket or gameId" }, 400);
+    }
+    const key = `pool/foz/${bucket}/${gameId}.foz`;
+    const obj = method === "HEAD" ? await env.CACHE_BUCKET.head(key) : await env.CACHE_BUCKET.get(key);
+    if (!obj) return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    const sha = obj.customMetadata?.sha256;
+    const etag = sha ? `"${sha}"` : obj.httpEtag;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(obj.size),
+      "Cache-Control": "public, max-age=3600, s-maxage=86400",
+      ETag: etag,
+    };
+    if (sha) headers["X-Content-Sha256"] = sha;
+    if (request.headers.get("If-None-Match") === etag) {
+      return new Response(null, { status: 304, headers });
+    }
+    const body = method === "HEAD" ? null : (obj as R2ObjectBody).body;
+    return new Response(body, { status: 200, headers });
+  }
+
+  // Public POST /v1/foz/:bucket/:gameId/submit
+  const submitMatch = path.match(/^\/v1\/foz\/([^/]+)\/([^/]+)\/submit$/);
+  if (submitMatch && method === "POST") {
+    const [, bucket, gameId] = submitMatch;
+    if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+      return json({ error: "invalid bucket or gameId" }, 400);
+    }
+    const allowed = await checkRateLimit(request);
+    if (!allowed) return json({ error: "rate limit exceeded" }, 429);
+
+    const declaredLen = Number(request.headers.get("Content-Length") ?? "0");
+    if (declaredLen > MAX_SUBMIT_BYTES) {
+      return json({ error: "payload too large", maxBytes: MAX_SUBMIT_BYTES }, 413);
+    }
+
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes.byteLength < MIN_FOZ_BYTES) {
+      return json({ error: "payload too small" }, 400);
+    }
+    if (bytes.byteLength > MAX_SUBMIT_BYTES) {
+      return json({ error: "payload too large", maxBytes: MAX_SUBMIT_BYTES }, 413);
+    }
+    if (!hasFozMagic(bytes)) {
+      return json({ error: "invalid fossilize archive header" }, 400);
+    }
+
+    const sha = await sha256Hex(bytes);
+    // Dedupe against existing published pool
+    const poolMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
+    if (poolMetaObj) {
+      const meta = (await poolMetaObj.json()) as Partial<PoolMeta>;
+      if (meta.sha256 === sha) {
+        return json({ status: "duplicate", sha256: sha, size: bytes.byteLength }, 200);
+      }
+    }
+
+    const inboxPrefix = `inbox/foz/${bucket}/${gameId}/`;
+    const inboxKey = `${inboxPrefix}${sha}.foz`;
+    const existingInbox = await env.CACHE_BUCKET.head(inboxKey);
+    if (existingInbox) {
+      return json({ status: "duplicate", sha256: sha, size: bytes.byteLength }, 200);
+    }
+
+    const pending = await env.CACHE_BUCKET.list({ prefix: inboxPrefix, limit: MAX_INBOX_PER_GAME });
+    if (pending.objects.length >= MAX_INBOX_PER_GAME) {
+      return json({ error: "game inbox full, try later" }, 429);
+    }
+
+    const customMetadata: Record<string, string> = {
+      sha256: sha,
+      size: String(bytes.byteLength),
+      submittedAt: new Date().toISOString(),
+    };
+    const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
+    const gpu = sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
+    const runtime = sanitizeHeader(request.headers.get("X-Amphora-Runtime"));
+    if (exeName) customMetadata.exeName = exeName;
+    if (gpu) customMetadata.gpu = gpu;
+    if (runtime) customMetadata.runtime = runtime;
+
+    await env.CACHE_BUCKET.put(inboxKey, bytes, {
+      httpMetadata: { contentType: "application/octet-stream" },
+      customMetadata,
+    });
+    return json({ status: "accepted", sha256: sha, size: bytes.byteLength }, 202);
+  }
+
+  // Internal merger routes (protected by Bearer MERGE_TOKEN)
+  if (path.startsWith("/internal/")) {
+    const authErr = requireMergeAuth(request, env);
+    if (authErr) return authErr;
+
+    if (method === "GET" && path === "/internal/inbox") {
+      const prefix = url.searchParams.get("prefix") ?? "inbox/foz/";
+      if (!prefix.startsWith("inbox/")) return json({ error: "invalid prefix" }, 400);
+      const objects: Array<{ key: string; size: number; customMetadata?: Record<string, string> }> = [];
+      let cursor: string | undefined;
+      do {
+        const page = await env.CACHE_BUCKET.list({ prefix, cursor, limit: 500, include: ["customMetadata"] });
+        for (const obj of page.objects) {
+          objects.push({ key: obj.key, size: obj.size, customMetadata: obj.customMetadata });
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor && objects.length < 2000);
+      return json({ count: objects.length, objects });
+    }
+
+    if (method === "GET" && path === "/internal/object") {
+      const key = url.searchParams.get("key") ?? "";
+      if (!key.startsWith("inbox/") && !key.startsWith("pool/")) {
+        return json({ error: "invalid key" }, 400);
+      }
+      const obj = await env.CACHE_BUCKET.get(key);
+      if (!obj) return json({ error: "not found" }, 404);
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(obj.size),
+        },
+      });
+    }
+
+    const putPoolMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)$/);
+    if (putPoolMatch && method === "PUT") {
+      const [, bucket, gameId] = putPoolMatch;
+      if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+        return json({ error: "invalid bucket or gameId" }, 400);
+      }
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      if (bytes.byteLength < MIN_FOZ_BYTES || bytes.byteLength > MAX_POOL_BYTES || !hasFozMagic(bytes)) {
+        return json({ error: "invalid pool archive" }, 400);
+      }
+
+      const sha = await sha256Hex(bytes);
+      const now = new Date().toISOString();
+      const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
+      const addedSubmissions = Math.max(1, Number(request.headers.get("X-Amphora-Submissions") ?? "1") || 1);
+
+      const prevMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
+      const prevMeta = prevMetaObj ? ((await prevMetaObj.json()) as Partial<PoolMeta>) : undefined;
+      const meta: PoolMeta = {
+        gameId,
+        bucket,
+        sha256: sha,
+        size: bytes.byteLength,
+        updatedAt: now,
+        submissions: (prevMeta?.submissions ?? 0) + addedSubmissions,
+        exeName: exeName ?? prevMeta?.exeName,
+      };
+
+      await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.foz`, bytes, {
+        httpMetadata: { contentType: "application/octet-stream" },
+        customMetadata: {
+          sha256: sha,
+          updatedAt: now,
+          ...(meta.exeName ? { exeName: meta.exeName } : {}),
+        },
+      });
+      await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.meta.json`, JSON.stringify(meta, null, 2), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+
+      // Update per-bucket index.json
+      const indexKey = `pool/foz/${bucket}/index.json`;
+      const prevIndexObj = await env.CACHE_BUCKET.get(indexKey);
+      const index: BucketIndex = prevIndexObj
+        ? ((await prevIndexObj.json()) as BucketIndex)
+        : { format: 1, bucket, updatedAt: now, games: {} };
+      index.updatedAt = now;
+      index.games[gameId] = {
+        sha256: sha,
+        size: bytes.byteLength,
+        updatedAt: now,
+        ...(meta.exeName ? { exeName: meta.exeName } : {}),
+      };
+      await env.CACHE_BUCKET.put(indexKey, JSON.stringify(index, null, 2), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+
+      return json({ ok: true, meta }, 200);
+    }
+
+    if (method === "DELETE" && path === "/internal/inbox") {
+      const payload = (await request.json()) as { keys?: string[] };
+      const keys = (payload.keys ?? []).filter((k) => typeof k === "string" && k.startsWith("inbox/"));
+      if (keys.length === 0) return json({ deleted: 0 }, 200);
+      await env.CACHE_BUCKET.delete(keys);
+      return json({ deleted: keys.length }, 200);
+    }
+
+    return json({ error: "not found" }, 404);
+  }
+
+  return json({ error: "not found" }, 404);
+}
+
+export default {
+  fetch(request: Request, env: Env): Promise<Response> {
+    return handleRequest(request, env);
+  },
+};
