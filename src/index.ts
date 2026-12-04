@@ -13,6 +13,8 @@ export interface PoolMeta {
   updatedAt: string;
   submissions: number;
   exeName?: string;
+  signature?: string;
+  keyId?: string;
 }
 
 export interface BucketIndex {
@@ -26,8 +28,16 @@ export interface BucketIndex {
       size: number;
       updatedAt: string;
       exeName?: string;
+      signature?: string;
+      keyId?: string;
     }
   >;
+}
+
+interface PoolSigning {
+  updatedAt?: string;
+  signature?: string;
+  keyId?: string;
 }
 
 // Valve Fossilize archive magic: 0x81 "FOSSILIZEDB" (12 bytes) + 4-byte version.
@@ -48,6 +58,9 @@ const RATE_LIMIT_PER_HOUR = 15;
 const BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
 const GAME_ID_RE = /^[0-9a-f]{16,64}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const SIGNATURE_RE = /^[0-9a-f]{128}$/; // 64-byte Ed25519 signature, lowercase hex
+const KEY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
 async function readMagicPrefixAndBuildStream(
   body: ReadableStream<Uint8Array>,
@@ -158,6 +171,55 @@ function sanitizeHeader(val: string | null, maxLen = 96): string | undefined {
   if (!val) return undefined;
   const clean = val.replace(/[^\x20-\x7e]/g, "").trim().slice(0, maxLen);
   return clean.length > 0 ? clean : undefined;
+}
+
+// Validates merger-supplied signing fields. Ed25519 signs
+// "amphora-foz-v1\n{bucket}\n{gameId}\n{sha256}\n{size}\n{updatedAt}", so updatedAt is stored verbatim.
+function parsePoolSigning(raw: {
+  updatedAt?: unknown;
+  signature?: unknown;
+  keyId?: unknown;
+}): { ok: true; value: PoolSigning } | { ok: false; error: string } {
+  const str = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : undefined);
+  const updatedAt = str(raw.updatedAt);
+  const signature = str(raw.signature)?.toLowerCase();
+  const keyId = str(raw.keyId);
+  if (updatedAt && (updatedAt.length > 40 || !ISO_8601_RE.test(updatedAt) || Number.isNaN(Date.parse(updatedAt)))) {
+    return { ok: false, error: "invalid updatedAt" };
+  }
+  if (!signature && !keyId) return { ok: true, value: { updatedAt } };
+  if (!signature || !SIGNATURE_RE.test(signature)) return { ok: false, error: "invalid signature" };
+  if (!keyId || !KEY_ID_RE.test(keyId)) return { ok: false, error: "invalid keyId" };
+  if (!updatedAt) return { ok: false, error: "updatedAt required with signature" };
+  return { ok: true, value: { updatedAt, signature, keyId } };
+}
+
+async function readPoolMeta(env: Env, bucket: string, gameId: string): Promise<Partial<PoolMeta> | undefined> {
+  const obj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
+  return obj ? ((await obj.json()) as Partial<PoolMeta>) : undefined;
+}
+
+// Persists pool meta.json and mirrors it (incl. signature/keyId) into the per-bucket index.json.
+async function writePoolMeta(env: Env, meta: PoolMeta): Promise<void> {
+  const { bucket, gameId } = meta;
+  const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
+  await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.meta.json`, JSON.stringify(meta, null, 2), jsonMeta);
+
+  const indexKey = `pool/foz/${bucket}/index.json`;
+  const prevIndexObj = await env.CACHE_BUCKET.get(indexKey);
+  const now = new Date().toISOString();
+  const index: BucketIndex = prevIndexObj
+    ? ((await prevIndexObj.json()) as BucketIndex)
+    : { format: 1, bucket, updatedAt: now, games: {} };
+  index.updatedAt = now;
+  index.games[gameId] = {
+    sha256: meta.sha256,
+    size: meta.size,
+    updatedAt: meta.updatedAt,
+    ...(meta.exeName ? { exeName: meta.exeName } : {}),
+    ...(meta.signature && meta.keyId ? { signature: meta.signature, keyId: meta.keyId } : {}),
+  };
+  await env.CACHE_BUCKET.put(indexKey, JSON.stringify(index, null, 2), jsonMeta);
 }
 
 function isFlagEnabled(val: string | undefined): boolean {
@@ -429,7 +491,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     }
 
     const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
-    const gpu = sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
+    const device =
+      sanitizeHeader(request.headers.get("X-Amphora-Device")) ?? sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
     const runtime = sanitizeHeader(request.headers.get("X-Amphora-Runtime"));
     const declaredShaRaw = request.headers.get("X-Content-Sha256")?.trim().toLowerCase() ?? "";
     const hasDeclaredSha = SHA256_RE.test(declaredShaRaw);
@@ -450,7 +513,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
             bytes: declaredLen,
             sha256: sha.slice(0, 12),
             exeName,
-            gpu,
+            device,
           });
           return json({ status: "duplicate", sha256: sha, size: declaredLen }, 200);
         }
@@ -469,7 +532,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           bytes: declaredLen,
           sha256: sha.slice(0, 12),
           exeName,
-          gpu,
+          device,
         });
         return json({ status: "duplicate", sha256: sha, size: declaredLen }, 200);
       }
@@ -522,7 +585,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         submittedAt: new Date().toISOString(),
       };
       if (exeName) customMetadata.exeName = exeName;
-      if (gpu) customMetadata.gpu = gpu;
+      if (device) customMetadata.device = device;
       if (runtime) customMetadata.runtime = runtime;
 
       try {
@@ -554,7 +617,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         bytes: declaredLen,
         sha256: sha.slice(0, 12),
         exeName,
-        gpu,
+        device,
         runtime,
       });
       return json({ status: "accepted", sha256: sha, size: declaredLen }, 202);
@@ -623,7 +686,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           bytes: bytes.byteLength,
           sha256: sha.slice(0, 12),
           exeName,
-          gpu,
+          device,
         });
         return json({ status: "duplicate", sha256: sha, size: bytes.byteLength }, 200);
       }
@@ -642,7 +705,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         bytes: bytes.byteLength,
         sha256: sha.slice(0, 12),
         exeName,
-        gpu,
+        device,
       });
       return json({ status: "duplicate", sha256: sha, size: bytes.byteLength }, 200);
     }
@@ -683,7 +746,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       submittedAt: new Date().toISOString(),
     };
     if (exeName) customMetadata.exeName = exeName;
-    if (gpu) customMetadata.gpu = gpu;
+    if (device) customMetadata.device = device;
     if (runtime) customMetadata.runtime = runtime;
 
     await env.CACHE_BUCKET.put(inboxKey, bytes, {
@@ -699,7 +762,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       bytes: bytes.byteLength,
       sha256: sha.slice(0, 12),
       exeName,
-      gpu,
+      device,
       runtime,
     });
     return json({ status: "accepted", sha256: sha, size: bytes.byteLength }, 202);
@@ -768,7 +831,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       }
       const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
       const declaredSha = request.headers.get("X-Content-Sha256")?.trim().toLowerCase() ?? "";
-      const now = new Date().toISOString();
+      const signing = parsePoolSigning({ updatedAt: request.headers.get("X-Amphora-Updated-At") });
+      if (!signing.ok) return json({ error: signing.error }, 400);
+      const now = signing.value.updatedAt ?? new Date().toISOString();
       const upload = await env.CACHE_BUCKET.createMultipartUpload(`pool/foz/${bucket}/${gameId}.foz`, {
         httpMetadata: { contentType: "application/octet-stream" },
         customMetadata: {
@@ -828,6 +893,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         size?: number;
         exeName?: string;
         submissions?: number;
+        updatedAt?: string;
+        signature?: string;
+        keyId?: string;
       };
       const uploadId = payload.uploadId?.trim() ?? "";
       const sha = payload.sha256?.trim().toLowerCase() ?? "";
@@ -836,6 +904,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       if (!uploadId || !SHA256_RE.test(sha) || !Number.isSafeInteger(size) || size < MIN_FOZ_BYTES || size > MAX_POOL_BYTES || parts.length === 0) {
         return json({ error: "invalid multipart complete payload" }, 400);
       }
+      const signing = parsePoolSigning(payload);
+      if (!signing.ok) return json({ error: signing.error }, 400);
       const key = `pool/foz/${bucket}/${gameId}.foz`;
       const upload = env.CACHE_BUCKET.resumeMultipartUpload(key, uploadId);
       const obj = await upload.complete(parts);
@@ -843,40 +913,22 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         await env.CACHE_BUCKET.delete(key);
         return json({ error: "completed pool size mismatch", expected: size, actual: obj.size }, 400);
       }
-      const now = new Date().toISOString();
       const exeName = sanitizeHeader(payload.exeName ?? null);
       const addedSubmissions = Math.max(1, Number(payload.submissions ?? 1) || 1);
 
-      const prevMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
-      const prevMeta = prevMetaObj ? ((await prevMetaObj.json()) as Partial<PoolMeta>) : undefined;
+      const prevMeta = await readPoolMeta(env, bucket, gameId);
       const meta: PoolMeta = {
         gameId,
         bucket,
         sha256: sha,
         size,
-        updatedAt: now,
+        updatedAt: signing.value.updatedAt ?? new Date().toISOString(),
         submissions: (prevMeta?.submissions ?? 0) + addedSubmissions,
         exeName: exeName ?? prevMeta?.exeName,
+        signature: signing.value.signature,
+        keyId: signing.value.keyId,
       };
-      await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.meta.json`, JSON.stringify(meta, null, 2), {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
-      });
-
-      const indexKey = `pool/foz/${bucket}/index.json`;
-      const prevIndexObj = await env.CACHE_BUCKET.get(indexKey);
-      const index: BucketIndex = prevIndexObj
-        ? ((await prevIndexObj.json()) as BucketIndex)
-        : { format: 1, bucket, updatedAt: now, games: {} };
-      index.updatedAt = now;
-      index.games[gameId] = {
-        sha256: sha,
-        size,
-        updatedAt: now,
-        ...(meta.exeName ? { exeName: meta.exeName } : {}),
-      };
-      await env.CACHE_BUCKET.put(indexKey, JSON.stringify(index, null, 2), {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
-      });
+      await writePoolMeta(env, meta);
 
       logEvent(request, startedAt, {
         event: "internal_pool_publish",
@@ -887,6 +939,70 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         parts: parts.length,
         bytes: size,
         submissions: meta.submissions,
+        signed: Boolean(meta.signature),
+        keyId: meta.keyId,
+      });
+      return json({ ok: true, meta }, 200);
+    }
+
+    // Re-sign an already-published pool without re-uploading its .foz bytes.
+    const resignMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)\/resign$/);
+    if (resignMatch && method === "POST") {
+      const [, bucket, gameId] = resignMatch;
+      if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+        return json({ error: "invalid bucket or gameId" }, 400);
+      }
+      const payload = (await request.json().catch(() => ({}))) as {
+        sha256?: unknown;
+        size?: unknown;
+        updatedAt?: unknown;
+        signature?: unknown;
+        keyId?: unknown;
+      };
+      const sha = typeof payload.sha256 === "string" ? payload.sha256.trim().toLowerCase() : "";
+      const size = typeof payload.size === "number" ? payload.size : NaN;
+      const signing = parsePoolSigning(payload);
+      if (!SHA256_RE.test(sha) || !Number.isSafeInteger(size)) {
+        return json({ error: "invalid resign payload" }, 400);
+      }
+      if (!signing.ok) return json({ error: signing.error }, 400);
+      if (!signing.value.signature) return json({ error: "signature and keyId required" }, 400);
+
+      const prevMeta = await readPoolMeta(env, bucket, gameId);
+      const poolObj = await env.CACHE_BUCKET.head(`pool/foz/${bucket}/${gameId}.foz`);
+      if (!prevMeta || !poolObj) return json({ error: "pool not found" }, 404);
+      const objSha = poolObj.customMetadata?.sha256;
+      if (prevMeta.sha256 !== sha || prevMeta.size !== size || poolObj.size !== size || (objSha && objSha !== sha)) {
+        logEvent(request, startedAt, {
+          event: "internal_pool_resign",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: 409,
+          reason: "pool_mismatch",
+        });
+        return json(
+          { error: "sha256/size do not match published pool", expected: { sha256: prevMeta.sha256, size: prevMeta.size } },
+          409,
+        );
+      }
+      const meta: PoolMeta = {
+        gameId,
+        bucket,
+        sha256: sha,
+        size,
+        updatedAt: signing.value.updatedAt!,
+        submissions: prevMeta.submissions ?? 0,
+        exeName: prevMeta.exeName,
+        signature: signing.value.signature,
+        keyId: signing.value.keyId,
+      };
+      await writePoolMeta(env, meta);
+      logEvent(request, startedAt, {
+        event: "internal_pool_resign",
+        bucket,
+        gameId: gameId.slice(0, 16),
+        status: 200,
+        keyId: meta.keyId,
       });
       return json({ ok: true, meta }, 200);
     }
@@ -913,7 +1029,13 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       const declaredLen = declaredLenRaw !== null ? Number(declaredLenRaw) : 0;
       const declaredShaRaw = request.headers.get("X-Content-Sha256")?.trim().toLowerCase() ?? "";
       const hasDeclaredSha = SHA256_RE.test(declaredShaRaw);
-      const now = new Date().toISOString();
+      const signing = parsePoolSigning({
+        updatedAt: request.headers.get("X-Amphora-Updated-At"),
+        signature: request.headers.get("X-Amphora-Signature"),
+        keyId: request.headers.get("X-Amphora-Key-Id"),
+      });
+      if (!signing.ok) return json({ error: signing.error }, 400);
+      const now = signing.value.updatedAt ?? new Date().toISOString();
       const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
       const addedSubmissions = Math.max(1, Number(request.headers.get("X-Amphora-Submissions") ?? "1") || 1);
 
@@ -966,8 +1088,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         });
       }
 
-      const prevMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
-      const prevMeta = prevMetaObj ? ((await prevMetaObj.json()) as Partial<PoolMeta>) : undefined;
+      const prevMeta = await readPoolMeta(env, bucket, gameId);
       const meta: PoolMeta = {
         gameId,
         bucket,
@@ -976,27 +1097,11 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         updatedAt: now,
         submissions: (prevMeta?.submissions ?? 0) + addedSubmissions,
         exeName: exeName ?? prevMeta?.exeName,
+        signature: signing.value.signature,
+        keyId: signing.value.keyId,
       };
-      await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.meta.json`, JSON.stringify(meta, null, 2), {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
-      });
-
-      // Update per-bucket index.json
-      const indexKey = `pool/foz/${bucket}/index.json`;
-      const prevIndexObj = await env.CACHE_BUCKET.get(indexKey);
-      const index: BucketIndex = prevIndexObj
-        ? ((await prevIndexObj.json()) as BucketIndex)
-        : { format: 1, bucket, updatedAt: now, games: {} };
-      index.updatedAt = now;
-      index.games[gameId] = {
-        sha256: sha,
-        size,
-        updatedAt: now,
-        ...(meta.exeName ? { exeName: meta.exeName } : {}),
-      };
-      await env.CACHE_BUCKET.put(indexKey, JSON.stringify(index, null, 2), {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
-      });
+      // Update meta.json and per-bucket index.json
+      await writePoolMeta(env, meta);
 
       logEvent(request, startedAt, {
         event: "internal_pool_publish",
@@ -1005,6 +1110,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         status: 200,
         bytes: size,
         submissions: meta.submissions,
+        signed: Boolean(meta.signature),
+        keyId: meta.keyId,
       });
       return json({ ok: true, meta }, 200);
     }

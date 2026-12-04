@@ -18,6 +18,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: python3 -m py_compile scripts/merge-inbox.py
+      - run: python3 -m unittest scripts/test_signing.py
 
   deploy:
     needs: check

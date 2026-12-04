@@ -522,3 +522,207 @@ test("REMOTE_DISABLED and SUBMIT_DISABLED server kill switches", async () => {
   );
   assert.equal(sub.status, 503);
 });
+
+const AUTH = { Authorization: "Bearer test-merge-secret" };
+const SIGNATURE = "ab".repeat(64);
+const KEY_ID = "amphora-cache-2026-12";
+const SIGNED_AT = "2026-12-05T06:13:00.123Z";
+
+async function readJson<T>(r2: MemoryR2, key: string): Promise<T> {
+  const obj = await r2.get(key);
+  assert.ok(obj, `${key} missing`);
+  return (await obj.json()) as T;
+}
+
+type StoredMeta = { sha256: string; size: number; updatedAt: string; submissions: number; signature?: string; keyId?: string };
+type StoredIndex = { games: Record<string, { sha256: string; size: number; updatedAt: string; signature?: string; keyId?: string }> };
+
+function putPool(env: Env, foz: Uint8Array, headers: Record<string, string>) {
+  return handleRequest(
+    new Request(`https://cache.test/internal/pool/foz/${BUCKET}/${GAME_ID}`, {
+      method: "PUT",
+      headers: { ...AUTH, "X-Amphora-Submissions": "1", ...headers },
+      body: foz,
+    }),
+    env,
+  );
+}
+
+test("single PUT publish persists signature, keyId, and exact merger updatedAt", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+  const foz = makeFakeFoz(11, 512);
+  const sha = await sha256Hex(foz);
+
+  const res = await putPool(env, foz, {
+    "Content-Length": String(foz.byteLength),
+    "X-Content-Sha256": sha,
+    "X-Amphora-Updated-At": SIGNED_AT,
+    "X-Amphora-Signature": SIGNATURE.toUpperCase(),
+    "X-Amphora-Key-Id": KEY_ID,
+  });
+  assert.equal(res.status, 200);
+
+  const meta = await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
+  assert.deepEqual(
+    { sha256: meta.sha256, size: meta.size, updatedAt: meta.updatedAt, signature: meta.signature, keyId: meta.keyId },
+    { sha256: sha, size: 512, updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID },
+  );
+  const entry = (await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID];
+  assert.deepEqual(entry, { sha256: sha, size: 512, updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID });
+
+  // Public endpoints expose the signed metadata
+  const pubMeta = await handleRequest(new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}.meta.json`), env);
+  assert.equal(((await pubMeta.json()) as StoredMeta).signature, SIGNATURE);
+
+  // Malformed signing input is rejected before anything is written
+  for (const bad of [
+    { "X-Amphora-Updated-At": SIGNED_AT, "X-Amphora-Signature": "ab".repeat(63), "X-Amphora-Key-Id": KEY_ID },
+    { "X-Amphora-Updated-At": SIGNED_AT, "X-Amphora-Signature": SIGNATURE },
+    { "X-Amphora-Signature": SIGNATURE, "X-Amphora-Key-Id": KEY_ID },
+    { "X-Amphora-Updated-At": "yesterday" },
+  ]) {
+    const rej = await putPool(env, makeFakeFoz(12, 512), bad);
+    assert.equal(rej.status, 400, JSON.stringify(bad));
+  }
+  assert.equal((await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`)).sha256, sha);
+
+  // A later unsigned publish must not inherit the stale signature
+  const unsigned = await putPool(env, makeFakeFoz(13, 256), {});
+  assert.equal(unsigned.status, 200);
+  const meta2 = await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
+  assert.equal(meta2.signature, undefined);
+  assert.equal(meta2.keyId, undefined);
+  assert.notEqual(meta2.updatedAt, SIGNED_AT);
+  const entry2 = (await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID];
+  assert.equal(entry2.signature, undefined);
+  assert.equal(entry2.updatedAt, meta2.updatedAt);
+});
+
+test("multipart publish persists signature, keyId, and exact merger updatedAt", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+  const full = makeFakeFoz(21, 1024);
+  const sha = await sha256Hex(full);
+  const base = `https://cache.test/internal/pool/foz/${BUCKET}/${GAME_ID}/multipart`;
+
+  const startRes = await handleRequest(
+    new Request(`${base}/start`, {
+      method: "POST",
+      headers: { ...AUTH, "X-Content-Sha256": sha, "X-Amphora-Updated-At": SIGNED_AT },
+    }),
+    env,
+  );
+  assert.equal(startRes.status, 200);
+  const { uploadId } = (await startRes.json()) as { uploadId: string };
+  assert.equal(r2.uploads.get(uploadId)?.customMetadata?.updatedAt, SIGNED_AT);
+
+  const parts = [];
+  for (const [i, chunk] of [full.subarray(0, 512), full.subarray(512)].entries()) {
+    const res = await handleRequest(
+      new Request(`${base}/part?uploadId=${uploadId}&partNumber=${i + 1}`, {
+        method: "PUT",
+        headers: { ...AUTH, "Content-Length": String(chunk.byteLength) },
+        body: chunk,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    parts.push(await res.json());
+  }
+
+  const complete = (extra: Record<string, unknown>) =>
+    handleRequest(
+      new Request(`${base}/complete`, {
+        method: "POST",
+        headers: { ...AUTH, "Content-Type": "application/json" },
+        body: JSON.stringify({ uploadId, parts, sha256: sha, size: full.byteLength, submissions: 2, ...extra }),
+      }),
+      env,
+    );
+  const badRes = await complete({ updatedAt: SIGNED_AT, signature: "zz".repeat(64), keyId: KEY_ID });
+  assert.equal(badRes.status, 400);
+  assert.ok(r2.uploads.has(uploadId), "invalid signature must be rejected before completing the upload");
+
+  const compRes = await complete({ updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID });
+  assert.equal(compRes.status, 200);
+
+  const meta = await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
+  assert.equal(meta.updatedAt, SIGNED_AT);
+  assert.equal(meta.signature, SIGNATURE);
+  assert.equal(meta.keyId, KEY_ID);
+  assert.equal(meta.submissions, 2);
+  const entry = (await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID];
+  assert.deepEqual(entry, { sha256: sha, size: 1024, updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID });
+});
+
+test("resign endpoint signs an existing pool in place and rejects mismatches", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+  const foz = makeFakeFoz(31, 512);
+  const sha = await sha256Hex(foz);
+  assert.equal((await putPool(env, foz, { "X-Amphora-Exe": "Heaven.exe" })).status, 200);
+  const before = await readJson<StoredMeta & { exeName?: string }>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
+  assert.equal(before.signature, undefined);
+  const fozBefore = r2.store.get(`pool/foz/${BUCKET}/${GAME_ID}.foz`);
+
+  const resign = (body: unknown, gameId = GAME_ID, headers: Record<string, string> = AUTH) =>
+    handleRequest(
+      new Request(`https://cache.test/internal/pool/foz/${BUCKET}/${gameId}/resign`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      env,
+    );
+  const good = { sha256: sha, size: 512, updatedAt: before.updatedAt, signature: SIGNATURE, keyId: KEY_ID };
+
+  assert.equal((await resign(good, GAME_ID, {})).status, 401);
+  assert.equal((await resign({ ...good, sha256: "0".repeat(64) })).status, 409);
+  assert.equal((await resign({ ...good, size: 513 })).status, 409);
+  assert.equal((await resign({ ...good, signature: undefined, keyId: undefined })).status, 400);
+  assert.equal((await resign({ ...good, updatedAt: undefined })).status, 400);
+  assert.equal((await resign(good, "f".repeat(64))).status, 404);
+  assert.equal((await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`)).signature, undefined);
+
+  const ok = await resign(good);
+  assert.equal(ok.status, 200);
+  const meta = await readJson<StoredMeta & { exeName?: string }>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
+  assert.deepEqual(meta, { ...before, signature: SIGNATURE, keyId: KEY_ID });
+  const entry = (await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID];
+  assert.deepEqual(entry, {
+    sha256: sha,
+    size: 512,
+    updatedAt: before.updatedAt,
+    exeName: "Heaven.exe",
+    signature: SIGNATURE,
+    keyId: KEY_ID,
+  });
+  assert.equal(r2.store.get(`pool/foz/${BUCKET}/${GAME_ID}.foz`), fozBefore, ".foz bytes must not be rewritten");
+
+  // Re-sign with a new updatedAt updates both meta.json and index.json
+  const resigned = await resign({ ...good, updatedAt: SIGNED_AT });
+  assert.equal(resigned.status, 200);
+  assert.equal((await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`)).updatedAt, SIGNED_AT);
+  assert.equal((await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID].updatedAt, SIGNED_AT);
+});
+
+test("submit accepts X-Amphora-Device and legacy X-Amphora-Gpu", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+  const cases: Array<[Record<string, string>, string]> = [
+    [{ "X-Amphora-Device": "Lenovo Legion Y700 (Adreno 830)" }, "Lenovo Legion Y700 (Adreno 830)"],
+    [{ "X-Amphora-Gpu": "Adreno 830" }, "Adreno 830"],
+    [{ "X-Amphora-Device": "Y700", "X-Amphora-Gpu": "Adreno 830" }, "Y700"],
+  ];
+  for (const [i, [headers, expected]] of cases.entries()) {
+    const foz = makeFakeFoz(40 + i, 256);
+    const res = await handleRequest(
+      new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, { method: "POST", headers, body: foz }),
+      env,
+    );
+    assert.equal(res.status, 202);
+    const head = await r2.head(`inbox/foz/${BUCKET}/${GAME_ID}/${await sha256Hex(foz)}.foz`);
+    assert.equal(head?.customMetadata?.device, expected);
+  }
+});

@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+    inputs:
+      resign_existing:
+        description: "Ed25519-sign already-published R2 pools that lack a valid signature"
+        type: boolean
+        default: false
 
 concurrency:
   group: merge-fossilize-inbox
@@ -51,4 +56,7 @@ jobs:
           MERGE_TOKEN: ${{ secrets.MERGE_TOKEN }}
           FOSSILIZE_MERGE_DB: ${{ github.workspace }}/.tools/bin/fossilize-merge-db
           FOSSILIZE_LIST: ${{ github.workspace }}/.tools/bin/fossilize-list
+          SIGNING_PRIVATE_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
+          SIGNING_KEY_ID: amphora-cache-2026-12
+          RESIGN_EXISTING: ${{ inputs.resign_existing == true && '1' || '0' }}
         run: python3 scripts/merge-inbox.py
