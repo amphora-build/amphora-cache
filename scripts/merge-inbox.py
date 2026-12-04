@@ -19,6 +19,8 @@ BASE_URL = os.environ["AMPHORA_CACHE_URL"].rstrip("/")
 MERGE_TOKEN = os.environ["MERGE_TOKEN"].strip()
 FOSSILIZE_MERGE = os.environ.get("FOSSILIZE_MERGE_DB", "fossilize-merge-db")
 FOSSILIZE_LIST = os.environ.get("FOSSILIZE_LIST", "fossilize-list")
+MAX_SUBMISSION_ENTRIES = 15_000
+MAX_POOL_BYTES = 40 * 1024 * 1024  # 40 MiB cap per game pool
 
 
 def api_request(
@@ -38,20 +40,24 @@ def api_request(
         return err.code, err.read()
 
 
-def validate_foz(path: pathlib.Path) -> bool:
-    """Validate that a .foz archive is parseable by Valve's fossilize-list."""
+def inspect_foz(path: pathlib.Path) -> int | None:
+    """Validate that a .foz archive is parseable by fossilize-list and return its entry count."""
     if not path.is_file() or path.stat().st_size < 64:
-        return False
+        return None
     res = subprocess.run(
         [FOSSILIZE_LIST, str(path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        capture_output=True,
+        text=True,
         timeout=30,
     )
     if res.returncode != 0:
-        print(f"  [reject] {path.name}: {res.stderr.decode(errors='replace').strip()}", file=sys.stderr)
-        return False
-    return True
+        print(f"  [reject] {path.name}: {res.stderr.strip()}", file=sys.stderr)
+        return None
+    entries = sum(1 for line in res.stdout.splitlines() if line.strip())
+    if entries <= 0:
+        print(f"  [reject] {path.name}: 0 entries", file=sys.stderr)
+        return None
+    return entries
 
 
 def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
@@ -69,14 +75,17 @@ def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
         inputs: list[pathlib.Path] = []
 
         # Fetch existing pool archive if present
+        existing_entries = 0
         pool_key = f"pool/foz/{bucket}/{game_id}.foz"
         status, pool_bytes = api_request("GET", f"/internal/object?key={urllib.parse.quote(pool_key)}")
         if status == 200 and len(pool_bytes) >= 64:
             existing = tmp_dir / "existing.foz"
             existing.write_bytes(pool_bytes)
-            if validate_foz(existing):
+            cnt = inspect_foz(existing)
+            if cnt is not None:
+                existing_entries = cnt
                 inputs.append(existing)
-                print(f"  loaded existing pool ({len(pool_bytes)} B)")
+                print(f"  loaded existing pool ({len(pool_bytes)} B, {cnt} entries)")
 
         # Fetch and validate inbox candidates
         valid_inbox = 0
@@ -88,13 +97,16 @@ def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
                 continue
             cand = tmp_dir / f"inbox_{idx}.foz"
             cand.write_bytes(body)
-            if validate_foz(cand):
+            cnt = inspect_foz(cand)
+            if cnt is not None and cnt <= MAX_SUBMISSION_ENTRIES:
                 inputs.append(cand)
                 valid_inbox += 1
+            elif cnt is not None:
+                print(f"  [reject] {key}: {cnt} entries exceeds limit {MAX_SUBMISSION_ENTRIES}", file=sys.stderr)
             processed_keys.append(key)
 
         if valid_inbox == 0:
-            print(f"  no valid inbox archives for {bucket}/{game_id}; dropping {len(processed_keys)} corrupt key(s)")
+            print(f"  no valid inbox archives for {bucket}/{game_id}; dropping {len(processed_keys)} rejected key(s)")
             return processed_keys
 
         merged = tmp_dir / "merged.foz"
@@ -107,7 +119,18 @@ def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
                 print(f"  [error] fossilize-merge-db failed: {res.stderr.strip()}", file=sys.stderr)
                 return []
 
+        merged_entries = inspect_foz(merged)
+        if merged_entries is None or merged_entries < existing_entries:
+            print(
+                f"  [reject] anti-rollback triggered: merged={merged_entries} < existing={existing_entries}",
+                file=sys.stderr,
+            )
+            return processed_keys
+
         merged_bytes = merged.read_bytes()
+        if len(merged_bytes) > MAX_POOL_BYTES:
+            print(f"  [reject] merged pool {len(merged_bytes)} B exceeds {MAX_POOL_BYTES} B cap", file=sys.stderr)
+            return processed_keys
         put_headers = {
             "Content-Type": "application/octet-stream",
             "X-Amphora-Submissions": str(valid_inbox),
