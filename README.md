@@ -1,5 +1,8 @@
 # amphora-cache
 
+> [!NOTE]
+> Ongoing development lives under [`amphora-build`](https://github.com/amphora-build). The [`amphora-dev`](https://github.com/amphora-dev) organization is a frozen submission snapshot reserved for the **Kiroween 2026** hackathon.
+
 Cloudflare Worker + R2 + GitHub Actions crowdsourced shader cache pool for [Amphora](https://github.com/amphora-build/amphora).
 
 ## Architecture
