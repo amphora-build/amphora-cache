@@ -1,7 +1,6 @@
 export interface Env {
   CACHE_BUCKET: R2Bucket;
   MERGE_TOKEN?: string;
-  CHALLENGE_SECRET?: string;
   REMOTE_DISABLED?: string;
   SUBMIT_DISABLED?: string;
 }
@@ -40,16 +39,11 @@ const MAX_SUBMIT_BYTES = 15 * 1024 * 1024; // 15 MiB per incremental upload
 const MAX_POOL_BYTES = 40 * 1024 * 1024; // 40 MiB merged pool cap per game
 const MAX_INBOX_PER_GAME = 10;
 const MAX_GLOBAL_INBOX_FILES = 200;
-const MAX_GLOBAL_INBOX_BYTES = 300 * 1024 * 1024; // 300 MiB inbox cap
-const MAX_GLOBAL_BUCKET_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB hard cap (< 10 GiB free tier)
+const MAX_GLOBAL_INBOX_BYTES = 300 * 1024 * 1024; // 300 MiB inbox cap (auto-expires in 7d)
 const RATE_LIMIT_PER_HOUR = 15;
-const CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const BASE_POW_DIFFICULTY = 20; // ~1M SHA-256 hashes (~0.4s on ARM64 phone, huge cost for bots)
-const MAX_POW_DIFFICULTY = 24; // ~16M hashes under heavy load
 
 const BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
 const GAME_ID_RE = /^[0-9a-f]{16,64}$/;
-const NONCE_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export function hasFozMagic(bytes: Uint8Array): boolean {
   if (bytes.byteLength < FOZ_MAGIC.length + 4) return false;
@@ -59,89 +53,11 @@ export function hasFozMagic(bytes: Uint8Array): boolean {
   return true;
 }
 
-export async function sha256Bytes(bytes: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-}
-
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await sha256Bytes(bytes);
-  return Array.from(digest)
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-}
-
-export function countLeadingZeroBits(digest: Uint8Array): number {
-  let bits = 0;
-  for (const byte of digest) {
-    if (byte === 0) {
-      bits += 8;
-    } else {
-      bits += Math.clz32(byte) - 24;
-      break;
-    }
-  }
-  return bits;
-}
-
-async function hmacSign(secret: string, message: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
-  return Array.from(sig)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-export async function issueChallenge(
-  secret: string,
-  ip: string,
-  difficulty: number,
-  nowMs = Date.now(),
-): Promise<{ challenge: string; difficulty: number; expiresAt: number }> {
-  const expiresAt = nowMs + CHALLENGE_TTL_MS;
-  const saltBytes = new Uint8Array(12);
-  crypto.getRandomValues(saltBytes);
-  const salt = Array.from(saltBytes)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  const ipHash = (await sha256Hex(new TextEncoder().encode(`${secret}:${ip}`))).slice(0, 16);
-  const payload = `${expiresAt}.${difficulty}.${ipHash}.${salt}`;
-  const sig = (await hmacSign(secret, payload)).slice(0, 32);
-  return { challenge: `${payload}.${sig}`, difficulty, expiresAt };
-}
-
-export async function verifyPow(
-  secret: string,
-  ip: string,
-  challenge: string,
-  nonce: string,
-  payloadSha256: string,
-  nowMs = Date.now(),
-): Promise<{ ok: true; difficulty: number } | { ok: false; reason: string }> {
-  if (!NONCE_RE.test(nonce)) return { ok: false, reason: "invalid_nonce" };
-  const parts = challenge.split(".");
-  if (parts.length !== 5) return { ok: false, reason: "malformed_challenge" };
-  const [expStr, diffStr, ipHash, salt, sig] = parts;
-  const expiresAt = Number(expStr);
-  const difficulty = Number(diffStr);
-  if (!Number.isFinite(expiresAt) || expiresAt < nowMs) return { ok: false, reason: "challenge_expired" };
-  if (expiresAt > nowMs + CHALLENGE_TTL_MS + 60_000) return { ok: false, reason: "challenge_future" };
-  if (!Number.isInteger(difficulty) || difficulty < 1 || difficulty > MAX_POW_DIFFICULTY) {
-    return { ok: false, reason: "invalid_difficulty" };
-  }
-  const expectedIpHash = (await sha256Hex(new TextEncoder().encode(`${secret}:${ip}`))).slice(0, 16);
-  if (!timingSafeEqual(ipHash, expectedIpHash)) return { ok: false, reason: "ip_mismatch" };
-  const expectedSig = (await hmacSign(secret, `${expStr}.${diffStr}.${ipHash}.${salt}`)).slice(0, 32);
-  if (!timingSafeEqual(sig, expectedSig)) return { ok: false, reason: "bad_signature" };
-
-  const proof = await sha256Bytes(new TextEncoder().encode(`${challenge}:${payloadSha256}:${nonce}`));
-  if (countLeadingZeroBits(proof) < difficulty) return { ok: false, reason: "insufficient_pow" };
-  return { ok: true, difficulty };
 }
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -171,10 +87,6 @@ function sanitizeHeader(val: string | null, maxLen = 96): string | undefined {
 
 function isFlagEnabled(val: string | undefined): boolean {
   return val?.trim().toLowerCase() === "true" || val?.trim() === "1";
-}
-
-function clientIp(request: Request): string {
-  return request.headers.get("CF-Connecting-IP") ?? "local";
 }
 
 function logEvent(request: Request, startedAt: number, fields: Record<string, unknown>): void {
@@ -209,7 +121,7 @@ function requireMergeAuth(request: Request, env: Env): Response | null {
 
 async function checkRateLimit(request: Request): Promise<boolean> {
   if (typeof caches === "undefined" || !("default" in caches)) return true;
-  const ip = clientIp(request);
+  const ip = request.headers.get("CF-Connecting-IP") ?? "local";
   const hourBucket = Math.floor(Date.now() / 3_600_000);
   const cacheKey = new Request(`https://ratelimit.internal/${encodeURIComponent(ip)}/${hourBucket}`);
   const cache = caches.default;
@@ -225,19 +137,10 @@ async function checkRateLimit(request: Request): Promise<boolean> {
   return true;
 }
 
-async function markChallengeUsed(challenge: string): Promise<boolean> {
-  if (typeof caches === "undefined" || !("default" in caches)) return true;
-  const cacheKey = new Request(`https://pow-used.internal/${encodeURIComponent(challenge)}`);
-  const cache = caches.default;
-  if (await cache.match(cacheKey)) return false;
-  await cache.put(cacheKey, new Response("1", { headers: { "Cache-Control": "public, max-age=360" } }));
-  return true;
-}
-
-async function measureBucketUsage(
+async function measurePrefix(
   bucket: R2Bucket,
   prefix: string,
-  limit = 1000,
+  limit: number,
 ): Promise<{ count: number; bytes: number }> {
   let count = 0;
   let bytes = 0;
@@ -253,12 +156,6 @@ async function measureBucketUsage(
   return { count, bytes };
 }
 
-function adaptiveDifficulty(inboxCount: number): number {
-  if (inboxCount >= 100) return MAX_POW_DIFFICULTY; // 24 bits (~16M hashes)
-  if (inboxCount >= 40) return 22; // ~4M hashes
-  return BASE_POW_DIFFICULTY; // 20 bits (~1M hashes)
-}
-
 export async function handleRequest(request: Request, env: Env): Promise<Response> {
   const startedAt = Date.now();
   const url = new URL(request.url);
@@ -270,14 +167,12 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       ok: true,
       service: "amphora-cache",
       version: 1,
-      powRequired: Boolean(env.CHALLENGE_SECRET?.trim()),
       remoteDisabled: isFlagEnabled(env.REMOTE_DISABLED),
       submitDisabled: isFlagEnabled(env.SUBMIT_DISABLED),
       endpoints: {
         index: "/v1/foz/:bucket/index.json",
         meta: "/v1/foz/:bucket/:gameId.meta.json",
         download: "/v1/foz/:bucket/:gameId.foz",
-        challenge: "GET /v1/foz/challenge",
         submit: "POST /v1/foz/:bucket/:gameId/submit",
       },
     });
@@ -291,30 +186,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return json({ error: "remote cache disabled" }, 503, { "Cache-Control": "no-store" });
   }
 
-  // Public GET /v1/foz/challenge (stateless HMAC-signed adaptive PoW challenge)
-  if (method === "GET" && path === "/v1/foz/challenge") {
-    if (isFlagEnabled(env.SUBMIT_DISABLED)) {
-      logEvent(request, startedAt, { event: "challenge", status: 503, reason: "submit_disabled" });
-      return json({ error: "submissions paused" }, 503, { "Cache-Control": "no-store" });
-    }
-    const secret = env.CHALLENGE_SECRET?.trim();
-    if (!secret) {
-      logEvent(request, startedAt, { event: "challenge", status: 503, reason: "no_challenge_secret" });
-      return json({ error: "challenge not configured" }, 503, { "Cache-Control": "no-store" });
-    }
-    const inboxUsage = await measureBucketUsage(env.CACHE_BUCKET, "inbox/foz/", MAX_GLOBAL_INBOX_FILES + 1);
-    if (inboxUsage.count >= MAX_GLOBAL_INBOX_FILES || inboxUsage.bytes >= MAX_GLOBAL_INBOX_BYTES) {
-      logEvent(request, startedAt, { event: "challenge", status: 503, reason: "global_inbox_full", ...inboxUsage });
-      return json({ error: "inbox temporarily full" }, 503, { "Cache-Control": "no-store" });
-    }
-    const diff = adaptiveDifficulty(inboxUsage.count);
-    const issued = await issueChallenge(secret, clientIp(request), diff);
-    logEvent(request, startedAt, { event: "challenge", status: 200, difficulty: diff, inboxCount: inboxUsage.count });
-    return json(issued, 200, { "Cache-Control": "no-store" });
-  }
-
   // Edge Cache lookup for public GET /v1/foz/* (index, meta, .foz)
-  const isCacheableGet = method === "GET" && path.startsWith("/v1/foz/") && path !== "/v1/foz/challenge";
+  const isCacheableGet = method === "GET" && path.startsWith("/v1/foz/");
   const edgeCache = isCacheableGet && typeof caches !== "undefined" && "default" in caches ? caches.default : null;
   if (edgeCache && !request.headers.get("If-None-Match")) {
     const cached = await edgeCache.match(request);
@@ -479,21 +352,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return json({ error: "payload too large", maxBytes: MAX_SUBMIT_BYTES }, 413);
     }
 
-    // Require signed PoW headers before reading large bodies when CHALLENGE_SECRET is configured.
-    const challengeSecret = env.CHALLENGE_SECRET?.trim();
-    const challengeHdr = request.headers.get("X-Amphora-Challenge")?.trim() ?? "";
-    const nonceHdr = request.headers.get("X-Amphora-Nonce")?.trim() ?? "";
-    if (challengeSecret && (!challengeHdr || !nonceHdr)) {
-      logEvent(request, startedAt, {
-        event: "submit",
-        bucket,
-        gameId: gameId.slice(0, 16),
-        status: 403,
-        reason: "missing_pow",
-      });
-      return json({ error: "proof-of-work required", challengeUrl: "/v1/foz/challenge" }, 403);
-    }
-
     const bytes = new Uint8Array(await request.arrayBuffer());
     if (bytes.byteLength < MIN_FOZ_BYTES) {
       logEvent(request, startedAt, {
@@ -529,36 +387,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return json({ error: "invalid fossilize archive header" }, 400);
     }
 
-    const sha = await sha256Hex(bytes);
-
-    if (challengeSecret) {
-      const pow = await verifyPow(challengeSecret, clientIp(request), challengeHdr, nonceHdr, sha);
-      if (!pow.ok) {
-        logEvent(request, startedAt, {
-          event: "submit",
-          bucket,
-          gameId: gameId.slice(0, 16),
-          status: 403,
-          reason: pow.reason,
-        });
-        return json({ error: "invalid proof-of-work", reason: pow.reason }, 403);
-      }
-      const fresh = await markChallengeUsed(challengeHdr);
-      if (!fresh) {
-        logEvent(request, startedAt, {
-          event: "submit",
-          bucket,
-          gameId: gameId.slice(0, 16),
-          status: 403,
-          reason: "challenge_replayed",
-        });
-        return json({ error: "challenge already used" }, 403);
-      }
-    }
-
     const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
     const gpu = sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
     const runtime = sanitizeHeader(request.headers.get("X-Amphora-Runtime"));
+    const sha = await sha256Hex(bytes);
 
     // Dedupe against existing published pool
     const poolMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
@@ -598,7 +430,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return json({ status: "duplicate", sha256: sha, size: bytes.byteLength }, 200);
     }
 
-    // Enforce per-game inbox cap, global inbox cap, and global 8 GiB free-tier safety ceiling
+    // Enforce per-game and global inbox caps (single cheap R2 list; total 8 GiB cap enforced by merger)
     const pendingGame = await env.CACHE_BUCKET.list({ prefix: inboxPrefix, limit: MAX_INBOX_PER_GAME });
     if (pendingGame.objects.length >= MAX_INBOX_PER_GAME) {
       logEvent(request, startedAt, {
@@ -611,7 +443,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return json({ error: "game inbox full, try later" }, 429);
     }
 
-    const globalInbox = await measureBucketUsage(env.CACHE_BUCKET, "inbox/foz/", MAX_GLOBAL_INBOX_FILES + 1);
+    const globalInbox = await measurePrefix(env.CACHE_BUCKET, "inbox/foz/", MAX_GLOBAL_INBOX_FILES + 1);
     if (
       globalInbox.count >= MAX_GLOBAL_INBOX_FILES ||
       globalInbox.bytes + bytes.byteLength > MAX_GLOBAL_INBOX_BYTES
@@ -626,19 +458,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         globalInboxBytes: globalInbox.bytes,
       });
       return json({ error: "inbox storage limit reached" }, 503, { "Cache-Control": "no-store" });
-    }
-
-    const poolUsage = await measureBucketUsage(env.CACHE_BUCKET, "pool/foz/", 5000);
-    if (poolUsage.bytes + globalInbox.bytes + bytes.byteLength > MAX_GLOBAL_BUCKET_BYTES) {
-      logEvent(request, startedAt, {
-        event: "submit",
-        bucket,
-        gameId: gameId.slice(0, 16),
-        status: 503,
-        reason: "bucket_cap_reached",
-        totalBytes: poolUsage.bytes + globalInbox.bytes,
-      });
-      return json({ error: "storage cap reached" }, 503, { "Cache-Control": "no-store" });
     }
 
     const customMetadata: Record<string, string> = {
@@ -678,15 +497,13 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     }
 
     if (method === "GET" && path === "/internal/stats") {
-      const poolPage = await env.CACHE_BUCKET.list({ prefix: "pool/foz/", limit: 1000 });
-      const inboxPage = await env.CACHE_BUCKET.list({ prefix: "inbox/foz/", limit: 1000 });
-      const poolFoz = poolPage.objects.filter((o) => o.key.endsWith(".foz"));
+      const poolUsage = await measurePrefix(env.CACHE_BUCKET, "pool/foz/", 10_000);
+      const inboxUsage = await measurePrefix(env.CACHE_BUCKET, "inbox/foz/", 1000);
       const stats = {
-        poolGames: poolFoz.length,
-        poolBytes: poolFoz.reduce((acc, o) => acc + o.size, 0),
-        pendingInbox: inboxPage.objects.length,
-        pendingInboxBytes: inboxPage.objects.reduce((acc, o) => acc + o.size, 0),
-        powRequired: Boolean(env.CHALLENGE_SECRET?.trim()),
+        poolObjects: poolUsage.count,
+        poolBytes: poolUsage.bytes,
+        pendingInbox: inboxUsage.count,
+        pendingInboxBytes: inboxUsage.bytes,
         remoteDisabled: isFlagEnabled(env.REMOTE_DISABLED),
         submitDisabled: isFlagEnabled(env.SUBMIT_DISABLED),
       };

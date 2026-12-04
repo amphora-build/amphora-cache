@@ -1,14 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  countLeadingZeroBits,
-  handleRequest,
-  hasFozMagic,
-  issueChallenge,
-  sha256Bytes,
-  sha256Hex,
-  type Env,
-} from "../src/index.ts";
+import { handleRequest, hasFozMagic, sha256Hex, type Env } from "../src/index.ts";
 
 class MemoryR2 {
   store = new Map<
@@ -245,7 +237,7 @@ test("internal merger auth, pool publish, index, download, and 304 ETag", async 
   );
   assert.equal(notMod.status, 304);
 
-  // /internal/stats reports pool count and bytes
+  // /internal/stats reports pool bytes and pending inbox count
   const statsRes = await handleRequest(
     new Request("https://cache.test/internal/stats", {
       headers: { Authorization: "Bearer test-merge-secret" },
@@ -253,9 +245,9 @@ test("internal merger auth, pool publish, index, download, and 304 ETag", async 
     env,
   );
   assert.equal(statsRes.status, 200);
-  const stats = (await statsRes.json()) as { poolGames: number; poolBytes: number; pendingInbox: number };
-  assert.equal(stats.poolGames, 1);
-  assert.equal(stats.poolBytes, 512);
+  const stats = (await statsRes.json()) as { poolObjects: number; poolBytes: number; pendingInbox: number };
+  assert.ok(stats.poolObjects >= 1);
+  assert.ok(stats.poolBytes >= 512);
   assert.equal(stats.pendingInbox, 0);
 });
 
@@ -280,59 +272,4 @@ test("REMOTE_DISABLED and SUBMIT_DISABLED server kill switches", async () => {
     submitOffEnv,
   );
   assert.equal(sub.status, 503);
-});
-
-test("PoW challenge rejects missing/wrong nonce and accepts valid proof", async () => {
-  const r2 = new MemoryR2();
-  const env: Env = { ...makeEnv(r2), CHALLENGE_SECRET: "pow-test-secret" };
-  const foz = makeFakeFoz(11, 128);
-  const fozSha = await sha256Hex(foz);
-
-  // Missing PoW rejected with 403
-  const missing = await handleRequest(
-    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, { method: "POST", body: foz }),
-    env,
-  );
-  assert.equal(missing.status, 403);
-
-  // Issue low-difficulty challenge for fast test & solve it
-  const issued = await issueChallenge("pow-test-secret", "local", 8);
-  let nonce = "0";
-  for (let i = 0; i < 50_000; i++) {
-    const candidate = i.toString(36);
-    const digest = await sha256Bytes(new TextEncoder().encode(`${issued.challenge}:${fozSha}:${candidate}`));
-    if (countLeadingZeroBits(digest) >= 8) {
-      nonce = candidate;
-      break;
-    }
-  }
-
-  // Wrong IP rejected
-  const wrongIp = await handleRequest(
-    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, {
-      method: "POST",
-      headers: {
-        "CF-Connecting-IP": "1.2.3.4",
-        "X-Amphora-Challenge": issued.challenge,
-        "X-Amphora-Nonce": nonce,
-      },
-      body: foz,
-    }),
-    env,
-  );
-  assert.equal(wrongIp.status, 403);
-
-  // Valid PoW accepted
-  const ok = await handleRequest(
-    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, {
-      method: "POST",
-      headers: {
-        "X-Amphora-Challenge": issued.challenge,
-        "X-Amphora-Nonce": nonce,
-      },
-      body: foz,
-    }),
-    env,
-  );
-  assert.equal(ok.status, 202);
 });

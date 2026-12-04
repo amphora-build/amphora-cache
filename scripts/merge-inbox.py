@@ -21,6 +21,7 @@ FOSSILIZE_MERGE = os.environ.get("FOSSILIZE_MERGE_DB", "fossilize-merge-db")
 FOSSILIZE_LIST = os.environ.get("FOSSILIZE_LIST", "fossilize-list")
 MAX_SUBMISSION_ENTRIES = 15_000
 MAX_POOL_BYTES = 40 * 1024 * 1024  # 40 MiB cap per game pool
+MAX_TOTAL_POOL_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB total pool cap (< 10 GiB R2 free tier)
 
 
 def api_request(
@@ -146,6 +147,13 @@ def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
 
 
 def main() -> int:
+    st_stats, stats_body = api_request("GET", "/internal/stats")
+    if st_stats == 200:
+        stats = json.loads(stats_body)
+        if stats.get("poolBytes", 0) >= MAX_TOTAL_POOL_BYTES:
+            print(f"Pool total {stats['poolBytes']} B reached {MAX_TOTAL_POOL_BYTES} B cap; skipping publish.")
+            return 0
+
     status, body = api_request("GET", "/internal/inbox?prefix=inbox/foz/")
     if status != 200:
         print(f"ERROR: GET /internal/inbox failed ({status}): {body.decode(errors='replace')}", file=sys.stderr)
