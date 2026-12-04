@@ -35,15 +35,90 @@ const FOZ_MAGIC = new Uint8Array([
   0x81, 0x46, 0x4f, 0x53, 0x53, 0x49, 0x4c, 0x49, 0x5a, 0x45, 0x44, 0x42,
 ]);
 const MIN_FOZ_BYTES = 64;
-const MAX_SUBMIT_BYTES = 15 * 1024 * 1024; // 15 MiB per incremental upload
-const MAX_POOL_BYTES = 40 * 1024 * 1024; // 40 MiB merged pool cap per game
+const MAX_BUFFERED_BYTES = 16 * 1024 * 1024; // <= 16 MiB allowed without X-Content-Sha256 (in-memory fallback)
+const MAX_SUBMIT_BYTES = 95 * 1024 * 1024; // 95 MiB per incremental upload (< 100 MiB CF Free/Pro HTTP limit)
+const MAX_POOL_SINGLE_PUT_BYTES = 95 * 1024 * 1024; // 95 MiB single PUT; larger pools use R2 multipart endpoints
+const MAX_POOL_BYTES = 256 * 1024 * 1024; // 256 MiB merged pool cap per game (via R2 multipart upload)
+const MAX_MULTIPART_PART_BYTES = 80 * 1024 * 1024; // 80 MiB max per multipart chunk (< 100 MiB CF HTTP limit)
 const MAX_INBOX_PER_GAME = 10;
-const MAX_GLOBAL_INBOX_FILES = 200;
-const MAX_GLOBAL_INBOX_BYTES = 300 * 1024 * 1024; // 300 MiB inbox cap (auto-expires in 7d)
+const MAX_GLOBAL_INBOX_FILES = 500;
+const MAX_GLOBAL_INBOX_BYTES = 1536 * 1024 * 1024; // 1.5 GiB inbox cap (auto-expires in 7d)
 const RATE_LIMIT_PER_HOUR = 15;
 
 const BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
 const GAME_ID_RE = /^[0-9a-f]{16,64}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+async function readMagicPrefixAndBuildStream(
+  body: ReadableStream<Uint8Array>,
+  expectedLength: number,
+): Promise<{ ok: true; stream: ReadableStream<Uint8Array> } | { ok: false; reason: "bad_magic" | "too_small" }> {
+  const reader = body.getReader();
+  const prefixChunks: Uint8Array[] = [];
+  let prefixLen = 0;
+  let doneEarly = false;
+
+  while (prefixLen < FOZ_MAGIC.length + 4) {
+    const { done, value } = await reader.read();
+    if (done) {
+      doneEarly = true;
+      break;
+    }
+    if (value && value.byteLength > 0) {
+      prefixChunks.push(value);
+      prefixLen += value.byteLength;
+    }
+  }
+
+  if (prefixLen < FOZ_MAGIC.length + 4) {
+    await reader.cancel().catch(() => {});
+    return { ok: false, reason: "too_small" };
+  }
+
+  const head = new Uint8Array(FOZ_MAGIC.length + 4);
+  let offset = 0;
+  for (const chunk of prefixChunks) {
+    const take = Math.min(chunk.byteLength, head.byteLength - offset);
+    head.set(chunk.subarray(0, take), offset);
+    offset += take;
+    if (offset >= head.byteLength) break;
+  }
+  if (!hasFozMagic(head)) {
+    await reader.cancel().catch(() => {});
+    return { ok: false, reason: "bad_magic" };
+  }
+
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of prefixChunks) {
+        controller.enqueue(chunk);
+      }
+      if (doneEarly) {
+        controller.close();
+      }
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (value && value.byteLength > 0) {
+        controller.enqueue(value);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+
+  if (typeof FixedLengthStream !== "undefined") {
+    const fls = new FixedLengthStream(expectedLength);
+    void source.pipeTo(fls.writable).catch(() => {});
+    return { ok: true, stream: fls.readable };
+  }
+  return { ok: true, stream: source };
+}
 
 export function hasFozMagic(bytes: Uint8Array): boolean {
   if (bytes.byteLength < FOZ_MAGIC.length + 4) return false;
@@ -339,7 +414,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return json({ error: "rate limit exceeded" }, 429);
     }
 
-    const declaredLen = Number(request.headers.get("Content-Length") ?? "0");
+    const declaredLenRaw = request.headers.get("Content-Length");
+    const declaredLen = declaredLenRaw !== null ? Number(declaredLenRaw) : 0;
     if (declaredLen > MAX_SUBMIT_BYTES) {
       logEvent(request, startedAt, {
         event: "submit",
@@ -350,6 +426,150 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         reason: "too_large",
       });
       return json({ error: "payload too large", maxBytes: MAX_SUBMIT_BYTES }, 413);
+    }
+
+    const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
+    const gpu = sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
+    const runtime = sanitizeHeader(request.headers.get("X-Amphora-Runtime"));
+    const declaredShaRaw = request.headers.get("X-Content-Sha256")?.trim().toLowerCase() ?? "";
+    const hasDeclaredSha = SHA256_RE.test(declaredShaRaw);
+
+    // Zero-buffering streaming path when client provides valid X-Content-Sha256 + Content-Length
+    if (hasDeclaredSha && declaredLen >= MIN_FOZ_BYTES && Number.isSafeInteger(declaredLen) && request.body) {
+      const sha = declaredShaRaw;
+      const poolMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
+      if (poolMetaObj) {
+        const meta = (await poolMetaObj.json()) as Partial<PoolMeta>;
+        if (meta.sha256 === sha) {
+          logEvent(request, startedAt, {
+            event: "submit",
+            bucket,
+            gameId: gameId.slice(0, 16),
+            status: 200,
+            result: "duplicate_pool",
+            bytes: declaredLen,
+            sha256: sha.slice(0, 12),
+            exeName,
+            gpu,
+          });
+          return json({ status: "duplicate", sha256: sha, size: declaredLen }, 200);
+        }
+      }
+
+      const inboxPrefix = `inbox/foz/${bucket}/${gameId}/`;
+      const inboxKey = `${inboxPrefix}${sha}.foz`;
+      const existingInbox = await env.CACHE_BUCKET.head(inboxKey);
+      if (existingInbox) {
+        logEvent(request, startedAt, {
+          event: "submit",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: 200,
+          result: "duplicate_inbox",
+          bytes: declaredLen,
+          sha256: sha.slice(0, 12),
+          exeName,
+          gpu,
+        });
+        return json({ status: "duplicate", sha256: sha, size: declaredLen }, 200);
+      }
+
+      const pendingGame = await env.CACHE_BUCKET.list({ prefix: inboxPrefix, limit: MAX_INBOX_PER_GAME });
+      if (pendingGame.objects.length >= MAX_INBOX_PER_GAME) {
+        logEvent(request, startedAt, {
+          event: "submit",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: 429,
+          reason: "game_inbox_full",
+        });
+        return json({ error: "game inbox full, try later" }, 429);
+      }
+
+      const globalInbox = await measurePrefix(env.CACHE_BUCKET, "inbox/foz/", MAX_GLOBAL_INBOX_FILES + 1);
+      if (
+        globalInbox.count >= MAX_GLOBAL_INBOX_FILES ||
+        globalInbox.bytes + declaredLen > MAX_GLOBAL_INBOX_BYTES
+      ) {
+        logEvent(request, startedAt, {
+          event: "submit",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: 503,
+          reason: "global_inbox_full",
+          globalInboxFiles: globalInbox.count,
+          globalInboxBytes: globalInbox.bytes,
+        });
+        return json({ error: "inbox storage limit reached" }, 503, { "Cache-Control": "no-store" });
+      }
+
+      const checked = await readMagicPrefixAndBuildStream(request.body, declaredLen);
+      if (!checked.ok) {
+        logEvent(request, startedAt, {
+          event: "submit",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: 400,
+          bytes: declaredLen,
+          reason: checked.reason,
+        });
+        return json({ error: "invalid fossilize archive header" }, 400);
+      }
+
+      const customMetadata: Record<string, string> = {
+        sha256: sha,
+        size: String(declaredLen),
+        submittedAt: new Date().toISOString(),
+      };
+      if (exeName) customMetadata.exeName = exeName;
+      if (gpu) customMetadata.gpu = gpu;
+      if (runtime) customMetadata.runtime = runtime;
+
+      try {
+        await env.CACHE_BUCKET.put(inboxKey, checked.stream, {
+          sha256: sha,
+          httpMetadata: { contentType: "application/octet-stream" },
+          customMetadata,
+        });
+      } catch (err) {
+        logEvent(request, startedAt, {
+          event: "submit",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: 400,
+          bytes: declaredLen,
+          reason: "stream_integrity_failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return json({ error: "checksum or content-length mismatch" }, 400);
+      }
+
+      logEvent(request, startedAt, {
+        event: "submit",
+        bucket,
+        gameId: gameId.slice(0, 16),
+        status: 202,
+        result: "accepted",
+        streamed: true,
+        bytes: declaredLen,
+        sha256: sha.slice(0, 12),
+        exeName,
+        gpu,
+        runtime,
+      });
+      return json({ status: "accepted", sha256: sha, size: declaredLen }, 202);
+    }
+
+    if (declaredLen > MAX_BUFFERED_BYTES) {
+      logEvent(request, startedAt, {
+        event: "submit",
+        bucket,
+        gameId: gameId.slice(0, 16),
+        status: 400,
+        bytes: declaredLen,
+        reason: "missing_sha256_for_large_upload",
+      });
+      return json({ error: "X-Content-Sha256 and Content-Length required for uploads over 16 MiB" }, 400);
     }
 
     const bytes = new Uint8Array(await request.arrayBuffer());
@@ -364,7 +584,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       });
       return json({ error: "payload too small" }, 400);
     }
-    if (bytes.byteLength > MAX_SUBMIT_BYTES) {
+    if (bytes.byteLength > MAX_BUFFERED_BYTES) {
       logEvent(request, startedAt, {
         event: "submit",
         bucket,
@@ -373,7 +593,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         bytes: bytes.byteLength,
         reason: "too_large",
       });
-      return json({ error: "payload too large", maxBytes: MAX_SUBMIT_BYTES }, 413);
+      return json({ error: "payload too large without X-Content-Sha256", maxBytes: MAX_SUBMIT_BYTES }, 413);
     }
     if (!hasFozMagic(bytes)) {
       logEvent(request, startedAt, {
@@ -387,9 +607,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return json({ error: "invalid fossilize archive header" }, 400);
     }
 
-    const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
-    const gpu = sanitizeHeader(request.headers.get("X-Amphora-Gpu"));
-    const runtime = sanitizeHeader(request.headers.get("X-Amphora-Runtime"));
     const sha = await sha256Hex(bytes);
 
     // Dedupe against existing published pool
@@ -542,21 +759,93 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       });
     }
 
-    const putPoolMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)$/);
-    if (putPoolMatch && method === "PUT") {
-      const [, bucket, gameId] = putPoolMatch;
+    // R2 Multipart Pool Upload (> 95 MiB up to 256 MiB, zero extra S3 credentials needed)
+    const mpStartMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)\/multipart\/start$/);
+    if (mpStartMatch && method === "POST") {
+      const [, bucket, gameId] = mpStartMatch;
       if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
         return json({ error: "invalid bucket or gameId" }, 400);
       }
-      const bytes = new Uint8Array(await request.arrayBuffer());
-      if (bytes.byteLength < MIN_FOZ_BYTES || bytes.byteLength > MAX_POOL_BYTES || !hasFozMagic(bytes)) {
-        return json({ error: "invalid pool archive" }, 400);
-      }
-
-      const sha = await sha256Hex(bytes);
-      const now = new Date().toISOString();
       const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
-      const addedSubmissions = Math.max(1, Number(request.headers.get("X-Amphora-Submissions") ?? "1") || 1);
+      const declaredSha = request.headers.get("X-Content-Sha256")?.trim().toLowerCase() ?? "";
+      const now = new Date().toISOString();
+      const upload = await env.CACHE_BUCKET.createMultipartUpload(`pool/foz/${bucket}/${gameId}.foz`, {
+        httpMetadata: { contentType: "application/octet-stream" },
+        customMetadata: {
+          ...(SHA256_RE.test(declaredSha) ? { sha256: declaredSha } : {}),
+          updatedAt: now,
+          ...(exeName ? { exeName } : {}),
+        },
+      });
+      return json({ uploadId: upload.uploadId, key: upload.key }, 200);
+    }
+
+    const mpPartMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)\/multipart\/part$/);
+    if (mpPartMatch && method === "PUT") {
+      const [, bucket, gameId] = mpPartMatch;
+      if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+        return json({ error: "invalid bucket or gameId" }, 400);
+      }
+      const uploadId = url.searchParams.get("uploadId")?.trim() ?? "";
+      const partNumber = Number(url.searchParams.get("partNumber") ?? "0");
+      const declaredLen = Number(request.headers.get("Content-Length") ?? "0");
+      if (!uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 100) {
+        return json({ error: "invalid uploadId or partNumber" }, 400);
+      }
+      if (!Number.isSafeInteger(declaredLen) || declaredLen <= 0 || declaredLen > MAX_MULTIPART_PART_BYTES || !request.body) {
+        return json({ error: "invalid part size", maxBytes: MAX_MULTIPART_PART_BYTES }, 400);
+      }
+      const key = `pool/foz/${bucket}/${gameId}.foz`;
+      let stream: ReadableStream<Uint8Array>;
+      if (partNumber === 1) {
+        const checked = await readMagicPrefixAndBuildStream(request.body, declaredLen);
+        if (!checked.ok) {
+          return json({ error: "invalid pool archive header" }, 400);
+        }
+        stream = checked.stream;
+      } else if (typeof FixedLengthStream !== "undefined") {
+        const fls = new FixedLengthStream(declaredLen);
+        void request.body.pipeTo(fls.writable).catch(() => {});
+        stream = fls.readable;
+      } else {
+        stream = request.body;
+      }
+      const upload = env.CACHE_BUCKET.resumeMultipartUpload(key, uploadId);
+      const uploaded = await upload.uploadPart(partNumber, stream);
+      return json({ partNumber: uploaded.partNumber, etag: uploaded.etag }, 200);
+    }
+
+    const mpCompleteMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)\/multipart\/complete$/);
+    if (mpCompleteMatch && method === "POST") {
+      const [, bucket, gameId] = mpCompleteMatch;
+      if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+        return json({ error: "invalid bucket or gameId" }, 400);
+      }
+      const payload = (await request.json()) as {
+        uploadId?: string;
+        parts?: Array<{ partNumber: number; etag: string }>;
+        sha256?: string;
+        size?: number;
+        exeName?: string;
+        submissions?: number;
+      };
+      const uploadId = payload.uploadId?.trim() ?? "";
+      const sha = payload.sha256?.trim().toLowerCase() ?? "";
+      const size = Number(payload.size ?? 0);
+      const parts = Array.isArray(payload.parts) ? payload.parts : [];
+      if (!uploadId || !SHA256_RE.test(sha) || !Number.isSafeInteger(size) || size < MIN_FOZ_BYTES || size > MAX_POOL_BYTES || parts.length === 0) {
+        return json({ error: "invalid multipart complete payload" }, 400);
+      }
+      const key = `pool/foz/${bucket}/${gameId}.foz`;
+      const upload = env.CACHE_BUCKET.resumeMultipartUpload(key, uploadId);
+      const obj = await upload.complete(parts);
+      if (obj.size !== size) {
+        await env.CACHE_BUCKET.delete(key);
+        return json({ error: "completed pool size mismatch", expected: size, actual: obj.size }, 400);
+      }
+      const now = new Date().toISOString();
+      const exeName = sanitizeHeader(payload.exeName ?? null);
+      const addedSubmissions = Math.max(1, Number(payload.submissions ?? 1) || 1);
 
       const prevMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
       const prevMeta = prevMetaObj ? ((await prevMetaObj.json()) as Partial<PoolMeta>) : undefined;
@@ -564,20 +853,130 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         gameId,
         bucket,
         sha256: sha,
-        size: bytes.byteLength,
+        size,
         updatedAt: now,
         submissions: (prevMeta?.submissions ?? 0) + addedSubmissions,
         exeName: exeName ?? prevMeta?.exeName,
       };
-
-      await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.foz`, bytes, {
-        httpMetadata: { contentType: "application/octet-stream" },
-        customMetadata: {
-          sha256: sha,
-          updatedAt: now,
-          ...(meta.exeName ? { exeName: meta.exeName } : {}),
-        },
+      await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.meta.json`, JSON.stringify(meta, null, 2), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
       });
+
+      const indexKey = `pool/foz/${bucket}/index.json`;
+      const prevIndexObj = await env.CACHE_BUCKET.get(indexKey);
+      const index: BucketIndex = prevIndexObj
+        ? ((await prevIndexObj.json()) as BucketIndex)
+        : { format: 1, bucket, updatedAt: now, games: {} };
+      index.updatedAt = now;
+      index.games[gameId] = {
+        sha256: sha,
+        size,
+        updatedAt: now,
+        ...(meta.exeName ? { exeName: meta.exeName } : {}),
+      };
+      await env.CACHE_BUCKET.put(indexKey, JSON.stringify(index, null, 2), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+
+      logEvent(request, startedAt, {
+        event: "internal_pool_publish",
+        bucket,
+        gameId: gameId.slice(0, 16),
+        status: 200,
+        multipart: true,
+        parts: parts.length,
+        bytes: size,
+        submissions: meta.submissions,
+      });
+      return json({ ok: true, meta }, 200);
+    }
+
+    const mpAbortMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)\/multipart\/abort$/);
+    if (mpAbortMatch && method === "DELETE") {
+      const [, bucket, gameId] = mpAbortMatch;
+      const uploadId = url.searchParams.get("uploadId")?.trim() ?? "";
+      if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId) || !uploadId) {
+        return json({ error: "invalid params" }, 400);
+      }
+      const upload = env.CACHE_BUCKET.resumeMultipartUpload(`pool/foz/${bucket}/${gameId}.foz`, uploadId);
+      await upload.abort();
+      return json({ aborted: true }, 200);
+    }
+
+    const putPoolMatch = path.match(/^\/internal\/pool\/foz\/([^/]+)\/([^/]+)$/);
+    if (putPoolMatch && method === "PUT") {
+      const [, bucket, gameId] = putPoolMatch;
+      if (!BUCKET_RE.test(bucket) || !GAME_ID_RE.test(gameId)) {
+        return json({ error: "invalid bucket or gameId" }, 400);
+      }
+      const declaredLenRaw = request.headers.get("Content-Length");
+      const declaredLen = declaredLenRaw !== null ? Number(declaredLenRaw) : 0;
+      const declaredShaRaw = request.headers.get("X-Content-Sha256")?.trim().toLowerCase() ?? "";
+      const hasDeclaredSha = SHA256_RE.test(declaredShaRaw);
+      const now = new Date().toISOString();
+      const exeName = sanitizeHeader(request.headers.get("X-Amphora-Exe"));
+      const addedSubmissions = Math.max(1, Number(request.headers.get("X-Amphora-Submissions") ?? "1") || 1);
+
+      let sha: string;
+      let size: number;
+
+      if (
+        hasDeclaredSha &&
+        declaredLen >= MIN_FOZ_BYTES &&
+        declaredLen <= MAX_POOL_SINGLE_PUT_BYTES &&
+        Number.isSafeInteger(declaredLen) &&
+        request.body
+      ) {
+        const checked = await readMagicPrefixAndBuildStream(request.body, declaredLen);
+        if (!checked.ok) {
+          return json({ error: "invalid pool archive" }, 400);
+        }
+        sha = declaredShaRaw;
+        size = declaredLen;
+        try {
+          await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.foz`, checked.stream, {
+            sha256: sha,
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: {
+              sha256: sha,
+              updatedAt: now,
+              ...(exeName ? { exeName } : {}),
+            },
+          });
+        } catch {
+          return json({ error: "pool checksum or length mismatch" }, 400);
+        }
+      } else {
+        if (declaredLen > MAX_BUFFERED_BYTES) {
+          return json({ error: "X-Content-Sha256 and Content-Length required for pools over 16 MiB" }, 400);
+        }
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        if (bytes.byteLength < MIN_FOZ_BYTES || bytes.byteLength > MAX_POOL_BYTES || !hasFozMagic(bytes)) {
+          return json({ error: "invalid pool archive" }, 400);
+        }
+        sha = await sha256Hex(bytes);
+        size = bytes.byteLength;
+        await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.foz`, bytes, {
+          httpMetadata: { contentType: "application/octet-stream" },
+          customMetadata: {
+            sha256: sha,
+            updatedAt: now,
+            ...(exeName ? { exeName } : {}),
+          },
+        });
+      }
+
+      const prevMetaObj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
+      const prevMeta = prevMetaObj ? ((await prevMetaObj.json()) as Partial<PoolMeta>) : undefined;
+      const meta: PoolMeta = {
+        gameId,
+        bucket,
+        sha256: sha,
+        size,
+        updatedAt: now,
+        submissions: (prevMeta?.submissions ?? 0) + addedSubmissions,
+        exeName: exeName ?? prevMeta?.exeName,
+      };
       await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.meta.json`, JSON.stringify(meta, null, 2), {
         httpMetadata: { contentType: "application/json; charset=utf-8" },
       });
@@ -591,7 +990,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       index.updatedAt = now;
       index.games[gameId] = {
         sha256: sha,
-        size: bytes.byteLength,
+        size,
         updatedAt: now,
         ...(meta.exeName ? { exeName: meta.exeName } : {}),
       };
@@ -604,7 +1003,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         bucket,
         gameId: gameId.slice(0, 16),
         status: 200,
-        bytes: bytes.byteLength,
+        bytes: size,
         submissions: meta.submissions,
       });
       return json({ ok: true, meta }, 200);

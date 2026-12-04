@@ -49,16 +49,39 @@ class MemoryR2 {
 
   async put(
     key: string,
-    value: Uint8Array | string | ArrayBuffer,
-    opts?: { customMetadata?: Record<string, string>; httpMetadata?: Record<string, string> },
+    value: Uint8Array | string | ArrayBuffer | ReadableStream<Uint8Array>,
+    opts?: { sha256?: string; customMetadata?: Record<string, string>; httpMetadata?: Record<string, string> },
   ) {
-    const bytes =
-      typeof value === "string"
-        ? new TextEncoder().encode(value)
-        : value instanceof Uint8Array
-          ? value
-          : new Uint8Array(value);
+    let bytes: Uint8Array;
+    if (typeof value === "string") {
+      bytes = new TextEncoder().encode(value);
+    } else if (value instanceof Uint8Array) {
+      bytes = value;
+    } else if (value instanceof ArrayBuffer) {
+      bytes = new Uint8Array(value);
+    } else {
+      const reader = value.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { done, value: chunk } = await reader.read();
+        if (done) break;
+        if (chunk) {
+          chunks.push(chunk);
+          total += chunk.byteLength;
+        }
+      }
+      bytes = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        bytes.set(c, off);
+        off += c.byteLength;
+      }
+    }
     const sha = await sha256Hex(bytes);
+    if (opts?.sha256 && opts.sha256.toLowerCase() !== sha) {
+      throw new Error(`sha256 mismatch: expected ${opts.sha256}, got ${sha}`);
+    }
     this.store.set(key, {
       bytes,
       customMetadata: opts?.customMetadata,
@@ -80,6 +103,101 @@ class MemoryR2 {
         customMetadata: v.customMetadata,
       }));
     return { objects, truncated: false };
+  }
+
+  uploads = new Map<
+    string,
+    {
+      key: string;
+      customMetadata?: Record<string, string>;
+      httpMetadata?: Record<string, string>;
+      parts: Map<number, { bytes: Uint8Array; etag: string }>;
+    }
+  >();
+
+  private async toBytes(value: Uint8Array | string | ArrayBuffer | ReadableStream<Uint8Array>): Promise<Uint8Array> {
+    if (typeof value === "string") return new TextEncoder().encode(value);
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    const reader = value.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value: chunk } = await reader.read();
+      if (done) break;
+      if (chunk) {
+        chunks.push(chunk);
+        total += chunk.byteLength;
+      }
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.byteLength;
+    }
+    return out;
+  }
+
+  async createMultipartUpload(
+    key: string,
+    opts?: { customMetadata?: Record<string, string>; httpMetadata?: Record<string, string> },
+  ) {
+    const uploadId = `mp-${this.uploads.size + 1}`;
+    this.uploads.set(uploadId, {
+      key,
+      customMetadata: opts?.customMetadata,
+      httpMetadata: opts?.httpMetadata,
+      parts: new Map(),
+    });
+    return this.resumeMultipartUpload(key, uploadId);
+  }
+
+  resumeMultipartUpload(key: string, uploadId: string) {
+    const self = this;
+    return {
+      key,
+      uploadId,
+      async uploadPart(partNumber: number, value: Uint8Array | string | ArrayBuffer | ReadableStream<Uint8Array>) {
+        const up = self.uploads.get(uploadId);
+        if (!up || up.key !== key) throw new Error("unknown multipart upload");
+        const bytes = await self.toBytes(value);
+        const etag = `"p${partNumber}-${(await sha256Hex(bytes)).slice(0, 12)}"`;
+        up.parts.set(partNumber, { bytes, etag });
+        return { partNumber, etag };
+      },
+      async complete(parts: Array<{ partNumber: number; etag: string }>) {
+        const up = self.uploads.get(uploadId);
+        if (!up || up.key !== key) throw new Error("unknown multipart upload");
+        const ordered = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+        const bufs: Uint8Array[] = [];
+        let total = 0;
+        for (const p of ordered) {
+          const saved = up.parts.get(p.partNumber);
+          if (!saved || saved.etag !== p.etag) throw new Error("missing or mismatched part");
+          bufs.push(saved.bytes);
+          total += saved.bytes.byteLength;
+        }
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (const b of bufs) {
+          merged.set(b, off);
+          off += b.byteLength;
+        }
+        const sha = await sha256Hex(merged);
+        self.store.set(key, {
+          bytes: merged,
+          customMetadata: up.customMetadata,
+          httpMetadata: up.httpMetadata,
+          etag: `"${sha.slice(0, 16)}"`,
+        });
+        self.uploads.delete(uploadId);
+        return { key, size: merged.byteLength };
+      },
+      async abort() {
+        self.uploads.delete(uploadId);
+      },
+    };
   }
 
   async delete(keys: string | string[]) {
@@ -152,6 +270,137 @@ test("submit validates magic, size, dedupe, and writes inbox", async () => {
   );
   assert.equal(dup.status, 200);
   assert.equal(((await dup.json()) as { status: string }).status, "duplicate");
+
+  // Streaming submit with X-Content-Sha256 + Content-Length: valid, duplicate, bad magic, bad checksum, too large
+  const streamFoz = makeFakeFoz(99, 512);
+  const streamSha = await sha256Hex(streamFoz);
+  const streamOk = await handleRequest(
+    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, {
+      method: "POST",
+      headers: {
+        "Content-Length": String(streamFoz.byteLength),
+        "X-Content-Sha256": streamSha,
+        "X-Amphora-Exe": "StreetFighter6.exe",
+      },
+      body: streamFoz,
+    }),
+    env,
+  );
+  assert.equal(streamOk.status, 202);
+
+  // Streaming duplicate short-circuits before reading body
+  const streamDup = await handleRequest(
+    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, {
+      method: "POST",
+      headers: {
+        "Content-Length": String(streamFoz.byteLength),
+        "X-Content-Sha256": streamSha,
+      },
+      body: streamFoz,
+    }),
+    env,
+  );
+  assert.equal(streamDup.status, 200);
+
+  // Streaming bad checksum rejected with 400 and never persisted
+  const wrongSha = "0".repeat(64);
+  const streamBadSha = await handleRequest(
+    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, {
+      method: "POST",
+      headers: {
+        "Content-Length": String(streamFoz.byteLength),
+        "X-Content-Sha256": wrongSha,
+      },
+      body: streamFoz,
+    }),
+    env,
+  );
+  assert.equal(streamBadSha.status, 400);
+  assert.equal(await r2.head(`inbox/foz/${BUCKET}/${GAME_ID}/${wrongSha}.foz`), null);
+
+  // Streaming payload > 95 MiB rejected with 413
+  const tooBig = await handleRequest(
+    new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}/submit`, {
+      method: "POST",
+      headers: {
+        "Content-Length": String(96 * 1024 * 1024),
+        "X-Content-Sha256": "1".repeat(64),
+      },
+      body: streamFoz,
+    }),
+    env,
+  );
+  assert.equal(tooBig.status, 413);
+});
+
+test("internal multipart pool publish supports multi-chunk R2 uploads up to 256 MiB", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+  const full = makeFakeFoz(77, 1024);
+  const sha = await sha256Hex(full);
+  const part1 = full.subarray(0, 512);
+  const part2 = full.subarray(512);
+  const auth = { Authorization: "Bearer test-merge-secret" };
+
+  const startRes = await handleRequest(
+    new Request(`https://cache.test/internal/pool/foz/${BUCKET}/${GAME_ID}/multipart/start`, {
+      method: "POST",
+      headers: { ...auth, "X-Content-Sha256": sha, "X-Amphora-Exe": "StreetFighter6.exe" },
+    }),
+    env,
+  );
+  assert.equal(startRes.status, 200);
+  const { uploadId } = (await startRes.json()) as { uploadId: string };
+
+  const p1Res = await handleRequest(
+    new Request(
+      `https://cache.test/internal/pool/foz/${BUCKET}/${GAME_ID}/multipart/part?uploadId=${uploadId}&partNumber=1`,
+      {
+        method: "PUT",
+        headers: { ...auth, "Content-Length": String(part1.byteLength) },
+        body: part1,
+      },
+    ),
+    env,
+  );
+  assert.equal(p1Res.status, 200);
+  const p1 = (await p1Res.json()) as { partNumber: number; etag: string };
+
+  const p2Res = await handleRequest(
+    new Request(
+      `https://cache.test/internal/pool/foz/${BUCKET}/${GAME_ID}/multipart/part?uploadId=${uploadId}&partNumber=2`,
+      {
+        method: "PUT",
+        headers: { ...auth, "Content-Length": String(part2.byteLength) },
+        body: part2,
+      },
+    ),
+    env,
+  );
+  assert.equal(p2Res.status, 200);
+  const p2 = (await p2Res.json()) as { partNumber: number; etag: string };
+
+  const compRes = await handleRequest(
+    new Request(`https://cache.test/internal/pool/foz/${BUCKET}/${GAME_ID}/multipart/complete`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        uploadId,
+        parts: [p1, p2],
+        sha256: sha,
+        size: full.byteLength,
+        exeName: "StreetFighter6.exe",
+        submissions: 2,
+      }),
+    }),
+    env,
+  );
+  assert.equal(compRes.status, 200);
+
+  const dlRes = await handleRequest(new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}.foz`), env);
+  assert.equal(dlRes.status, 200);
+  assert.equal(dlRes.headers.get("X-Content-Sha256"), sha);
+  assert.deepEqual(new Uint8Array(await dlRes.arrayBuffer()), full);
 });
 
 test("internal merger auth, pool publish, index, download, and 304 ETag", async () => {

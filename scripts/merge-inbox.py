@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import pathlib
@@ -19,8 +20,10 @@ BASE_URL = os.environ["AMPHORA_CACHE_URL"].rstrip("/")
 MERGE_TOKEN = os.environ["MERGE_TOKEN"].strip()
 FOSSILIZE_MERGE = os.environ.get("FOSSILIZE_MERGE_DB", "fossilize-merge-db")
 FOSSILIZE_LIST = os.environ.get("FOSSILIZE_LIST", "fossilize-list")
-MAX_SUBMISSION_ENTRIES = 15_000
-MAX_POOL_BYTES = 40 * 1024 * 1024  # 40 MiB cap per game pool
+MAX_SUBMISSION_ENTRIES = 200_000
+MAX_SINGLE_PUT_BYTES = 80 * 1024 * 1024  # <= 80 MiB uses single PUT; > 80 MiB uses R2 multipart
+MULTIPART_CHUNK_BYTES = 50 * 1024 * 1024  # 50 MiB per multipart chunk (< 100 MiB CF HTTP limit)
+MAX_POOL_BYTES = 256 * 1024 * 1024  # 256 MiB cap per game pool (supports large DX12/UE5 AAA games)
 MAX_TOTAL_POOL_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB total pool cap (< 10 GiB R2 free tier)
 
 
@@ -132,16 +135,76 @@ def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
         if len(merged_bytes) > MAX_POOL_BYTES:
             print(f"  [reject] merged pool {len(merged_bytes)} B exceeds {MAX_POOL_BYTES} B cap", file=sys.stderr)
             return processed_keys
-        put_headers = {
-            "Content-Type": "application/octet-stream",
-            "X-Amphora-Submissions": str(valid_inbox),
-        }
-        if exe_name:
-            put_headers["X-Amphora-Exe"] = exe_name
-        st, resp = api_request("PUT", f"/internal/pool/foz/{bucket}/{game_id}", data=merged_bytes, headers=put_headers)
-        if st != 200:
-            print(f"  [error] PUT pool failed ({st}): {resp.decode(errors='replace')}", file=sys.stderr)
-            return []
+        merged_sha = hashlib.sha256(merged_bytes).hexdigest()
+        if len(merged_bytes) <= MAX_SINGLE_PUT_BYTES:
+            put_headers = {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(merged_bytes)),
+                "X-Content-Sha256": merged_sha,
+                "X-Amphora-Submissions": str(valid_inbox),
+            }
+            if exe_name:
+                put_headers["X-Amphora-Exe"] = exe_name
+            st, resp = api_request("PUT", f"/internal/pool/foz/{bucket}/{game_id}", data=merged_bytes, headers=put_headers)
+            if st != 200:
+                print(f"  [error] PUT pool failed ({st}): {resp.decode(errors='replace')}", file=sys.stderr)
+                return []
+        else:
+            start_headers = {"X-Content-Sha256": merged_sha}
+            if exe_name:
+                start_headers["X-Amphora-Exe"] = exe_name
+            st, resp = api_request(
+                "POST",
+                f"/internal/pool/foz/{bucket}/{game_id}/multipart/start",
+                data=b"",
+                headers=start_headers,
+            )
+            if st != 200:
+                print(f"  [error] multipart start failed ({st}): {resp.decode(errors='replace')}", file=sys.stderr)
+                return []
+            upload_id = json.loads(resp)["uploadId"]
+            parts: list[dict] = []
+            try:
+                part_no = 1
+                for off in range(0, len(merged_bytes), MULTIPART_CHUNK_BYTES):
+                    chunk = merged_bytes[off : off + MULTIPART_CHUNK_BYTES]
+                    qs = urllib.parse.urlencode({"uploadId": upload_id, "partNumber": part_no})
+                    pst, presp = api_request(
+                        "PUT",
+                        f"/internal/pool/foz/{bucket}/{game_id}/multipart/part?{qs}",
+                        data=chunk,
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": str(len(chunk)),
+                        },
+                    )
+                    if pst != 200:
+                        raise RuntimeError(f"part {part_no} HTTP {pst}: {presp.decode(errors='replace')}")
+                    parts.append(json.loads(presp))
+                    part_no += 1
+                complete_body = json.dumps(
+                    {
+                        "uploadId": upload_id,
+                        "parts": parts,
+                        "sha256": merged_sha,
+                        "size": len(merged_bytes),
+                        "submissions": valid_inbox,
+                        **({"exeName": exe_name} if exe_name else {}),
+                    }
+                ).encode()
+                cst, cresp = api_request(
+                    "POST",
+                    f"/internal/pool/foz/{bucket}/{game_id}/multipart/complete",
+                    data=complete_body,
+                    headers={"Content-Type": "application/json"},
+                )
+                if cst != 200:
+                    raise RuntimeError(f"complete HTTP {cst}: {cresp.decode(errors='replace')}")
+            except Exception as err:
+                print(f"  [error] multipart pool upload failed: {err}", file=sys.stderr)
+                qs = urllib.parse.urlencode({"uploadId": upload_id})
+                api_request("DELETE", f"/internal/pool/foz/{bucket}/{game_id}/multipart/abort?{qs}")
+                return []
         print(f"  published pool ({len(merged_bytes)} B, +{valid_inbox} valid submission(s))")
         return processed_keys
 
