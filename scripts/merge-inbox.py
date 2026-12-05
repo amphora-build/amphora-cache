@@ -22,6 +22,10 @@ BASE_URL = os.environ.get("AMPHORA_CACHE_URL", "https://cache.amphora.build").rs
 MERGE_TOKEN = os.environ.get("MERGE_TOKEN", "").strip()
 FOSSILIZE_MERGE = os.environ.get("FOSSILIZE_MERGE_DB", "fossilize-merge-db")
 FOSSILIZE_LIST = os.environ.get("FOSSILIZE_LIST", "fossilize-list")
+# Fossilize resource tags (cli/fossilize_list.cpp):
+# 0=applicationInfo (default when --tag is omitted), 4=shaderModule,
+# 6=graphicsPipeline, 7=computePipeline, 9=raytracingPipeline.
+FOZ_COUNT_TAGS = (4, 6, 7, 9)
 MAX_SUBMISSION_ENTRIES = 200_000
 MAX_SINGLE_PUT_BYTES = 80 * 1024 * 1024  # <= 80 MiB uses single PUT; > 80 MiB uses R2 multipart
 MULTIPART_CHUNK_BYTES = 50 * 1024 * 1024  # 50 MiB per multipart chunk (< 100 MiB CF HTTP limit)
@@ -248,23 +252,25 @@ def api_request(
 
 
 def inspect_foz(path: pathlib.Path) -> int | None:
-    """Validate that a .foz archive is parseable by fossilize-list and return its entry count."""
+    """Validate that a .foz archive is parseable by fossilize-list and return its shader/pipeline entry count."""
     if not path.is_file() or path.stat().st_size < 64:
         return None
-    res = subprocess.run(
-        [FOSSILIZE_LIST, str(path)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if res.returncode != 0:
-        print(f"  [reject] {path.name}: {res.stderr.strip()}", file=sys.stderr)
+    total = 0
+    for tag in FOZ_COUNT_TAGS:
+        res = subprocess.run(
+            [FOSSILIZE_LIST, "--tag", str(tag), str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if res.returncode != 0:
+            print(f"  [reject] {path.name} (tag {tag}): {res.stderr.strip()}", file=sys.stderr)
+            return None
+        total += sum(1 for line in res.stdout.splitlines() if line.strip())
+    if total <= 0:
+        print(f"  [reject] {path.name}: 0 shader/pipeline entries", file=sys.stderr)
         return None
-    entries = sum(1 for line in res.stdout.splitlines() if line.strip())
-    if entries <= 0:
-        print(f"  [reject] {path.name}: 0 entries", file=sys.stderr)
-        return None
-    return entries
+    return total
 
 
 def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
@@ -419,7 +425,7 @@ def merge_group(bucket: str, game_id: str, items: list[dict]) -> list[str]:
                 api_request("DELETE", f"/internal/pool/foz/{bucket}/{game_id}/multipart/abort?{qs}")
                 return []
         signed_note = f", signed keyId={signing['keyId']}" if "keyId" in signing else ", unsigned"
-        print(f"  published pool ({len(merged_bytes)} B, +{valid_inbox} valid submission(s){signed_note})")
+        print(f"  published pool ({len(merged_bytes)} B, {merged_entries} entries, +{valid_inbox} valid submission(s){signed_note})")
         return processed_keys
 
 
