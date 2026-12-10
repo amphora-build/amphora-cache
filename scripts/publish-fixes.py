@@ -119,19 +119,34 @@ def main() -> int:
     parser.add_argument("--bundle", type=pathlib.Path, required=True, help="Path to v1.json produced by sync-fixes.py --bundle")
     parser.add_argument("--base-url", default=os.environ.get("AMPHORA_CACHE_URL", "https://cache.amphora.build"))
     parser.add_argument("--key-id", default=os.environ.get("SIGNING_KEY_ID", ""))
+    parser.add_argument("--if-changed", action="store_true", help="Skip publish when live fixes array is already identical")
     parser.add_argument("--dry-run", action="store_true", help="Sign and print metadata without uploading")
     args = parser.parse_args()
 
     mod = _load_merge_module()
-    priv_pem = os.environ.get("SIGNING_PRIVATE_KEY", "").strip()
-    if not priv_pem:
-        print("ERROR: SIGNING_PRIVATE_KEY environment variable is required", file=sys.stderr)
-        return 1
-
     raw_bytes = args.bundle.read_bytes()
     parsed = json.loads(raw_bytes.decode("utf-8"))
     if parsed.get("format") != FIXES_FORMAT or not isinstance(parsed.get("fixes"), list):
         print("ERROR: bundle must be JSON with format=1 and a fixes array", file=sys.stderr)
+        return 1
+
+    if args.if_changed:
+        live_url = f"{args.base_url.rstrip('/')}/v1/fixes/v1.json"
+        try:
+            with urllib.request.urlopen(live_url, timeout=15) as resp:
+                live = json.loads(resp.read().decode("utf-8"))
+            if live.get("format") == FIXES_FORMAT and live.get("fixes") == parsed.get("fixes"):
+                print(f"Unchanged ({len(parsed['fixes'])} fix(es) already live); skipping publish.")
+                return 0
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                print(f"Note: live check returned HTTP {err.code}; proceeding with publish.")
+        except Exception as err:
+            print(f"Note: live check failed ({err}); proceeding with publish.")
+
+    priv_pem = os.environ.get("SIGNING_PRIVATE_KEY", "").strip()
+    if not priv_pem:
+        print("ERROR: SIGNING_PRIVATE_KEY environment variable is required", file=sys.stderr)
         return 1
     updated_at = str(parsed.get("updatedAt") or mod.utc_now_iso())
     sha = hashlib.sha256(raw_bytes).hexdigest()

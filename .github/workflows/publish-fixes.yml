@@ -1,12 +1,18 @@
 name: Publish Per-Game Fixes
 
 on:
+  schedule:
+    - cron: "15 * * * *"
   workflow_dispatch:
     inputs:
       amphora_ref:
         description: "Git ref of amphora-build/amphora to bundle fixes from"
         type: string
         default: main
+      force:
+        description: "Re-sign and publish even when live fixes are unchanged"
+        type: boolean
+        default: false
       dry_run:
         description: "Sign and print metadata without publishing to R2"
         type: boolean
@@ -45,6 +51,9 @@ jobs:
           SIGNING_KEY_ID: amphora-cache-2026-12
         run: |
           args=(--bundle out/v1.json)
+          if [ "${{ inputs.force }}" != "true" ]; then
+            args+=(--if-changed)
+          fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             args+=(--dry-run)
           fi

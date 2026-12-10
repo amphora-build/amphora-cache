@@ -123,20 +123,37 @@ def main() -> int:
     parser.add_argument("--manifest", type=pathlib.Path, required=True, help="Path to p<N>.json runtime manifest")
     parser.add_argument("--base-url", default=os.environ.get("AMPHORA_CACHE_URL", "https://cache.amphora.build"))
     parser.add_argument("--key-id", default=os.environ.get("SIGNING_KEY_ID", ""))
+    parser.add_argument("--if-changed", action="store_true", help="Skip publish when live manifest content is identical")
     parser.add_argument("--dry-run", action="store_true", help="Sign and print metadata without uploading")
     args = parser.parse_args()
 
     mod = _load_merge_module()
-    priv_pem = os.environ.get("SIGNING_PRIVATE_KEY", "").strip()
-    if not priv_pem:
-        print("ERROR: SIGNING_PRIVATE_KEY environment variable is required", file=sys.stderr)
-        return 1
-
     raw_bytes = args.manifest.read_bytes()
     parsed = json.loads(raw_bytes.decode("utf-8"))
     protocol = parsed.get("protocol")
     if parsed.get("format") != RUNTIME_FORMAT or not isinstance(protocol, int) or protocol < 1:
         print("ERROR: manifest must have format=1 and positive integer protocol", file=sys.stderr)
+        return 1
+
+    if args.if_changed:
+        live_url = f"{args.base_url.rstrip('/')}/v1/runtime/p{protocol}.json"
+        try:
+            with urllib.request.urlopen(live_url, timeout=15) as resp:
+                live = json.loads(resp.read().decode("utf-8"))
+            live_cmp = {k: v for k, v in live.items() if k != "updatedAt"}
+            local_cmp = {k: v for k, v in parsed.items() if k != "updatedAt"}
+            if live_cmp == local_cmp:
+                print(f"Unchanged (p{protocol} {parsed.get('id')} already live); skipping publish.")
+                return 0
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                print(f"Note: live check returned HTTP {err.code}; proceeding with publish.")
+        except Exception as err:
+            print(f"Note: live check failed ({err}); proceeding with publish.")
+
+    priv_pem = os.environ.get("SIGNING_PRIVATE_KEY", "").strip()
+    if not priv_pem:
+        print("ERROR: SIGNING_PRIVATE_KEY environment variable is required", file=sys.stderr)
         return 1
     updated_at = str(parsed.get("updatedAt") or mod.utc_now_iso())
     sha = hashlib.sha256(raw_bytes).hexdigest()

@@ -1,6 +1,8 @@
 name: Publish Runtime Channel
 
 on:
+  schedule:
+    - cron: "20 * * * *"
   workflow_dispatch:
     inputs:
       amphora_ref:
@@ -15,10 +17,16 @@ on:
         description: "Optional human-readable release notes for the update banner"
         type: string
         default: ""
+      force:
+        description: "Re-sign and publish even when live runtime manifest is unchanged"
+        type: boolean
+        default: false
       dry_run:
         description: "Sign and print metadata without publishing to R2"
         type: boolean
         default: false
+  repository_dispatch:
+    types: [publish-runtime]
 
 concurrency:
   group: publish-runtime
@@ -53,6 +61,9 @@ jobs:
           SIGNING_KEY_ID: amphora-cache-2026-12
         run: |
           args=(--manifest "out/p${{ inputs.protocol || 1 }}.json")
+          if [ "${{ inputs.force }}" != "true" ]; then
+            args+=(--if-changed)
+          fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             args+=(--dry-run)
           fi
