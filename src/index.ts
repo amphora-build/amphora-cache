@@ -311,6 +311,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         meta: "/v1/foz/:bucket/:gameId.meta.json",
         download: "/v1/foz/:bucket/:gameId.foz",
         submit: "POST /v1/foz/:bucket/:gameId/submit",
+        fixesMeta: "/v1/fixes/v1.meta.json",
+        fixesBundle: "/v1/fixes/v1.json",
       },
     });
     logEvent(request, startedAt, { event: "health", status: 200 });
@@ -323,8 +325,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return json({ error: "remote cache disabled" }, 503, { "Cache-Control": "no-store" });
   }
 
-  // Edge Cache lookup for public GET /v1/foz/* (index, meta, .foz)
-  const isCacheableGet = method === "GET" && path.startsWith("/v1/foz/");
+  // Edge Cache lookup for public GET /v1/foz/* and /v1/fixes/*
+  const isCacheableGet = method === "GET" && (path.startsWith("/v1/foz/") || path.startsWith("/v1/fixes/"));
   const edgeCache = isCacheableGet && typeof caches !== "undefined" && "default" in caches ? caches.default : null;
   if (edgeCache && !request.headers.get("If-None-Match")) {
     const cached = await edgeCache.match(request);
@@ -332,6 +334,39 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       logEvent(request, startedAt, { event: "edge_cache_hit", status: cached.status });
       return cached;
     }
+  }
+
+  // Public GET/HEAD /v1/fixes/v1.meta.json and /v1/fixes/v1.json
+  if ((path === "/v1/fixes/v1.meta.json" || path === "/v1/fixes/v1.json") && (method === "GET" || method === "HEAD")) {
+    const isMeta = path.endsWith(".meta.json");
+    const key = isMeta ? "fixes/v1.meta.json" : "fixes/v1.json";
+    const obj = method === "HEAD" ? await env.CACHE_BUCKET.head(key) : await env.CACHE_BUCKET.get(key);
+    if (!obj) {
+      logEvent(request, startedAt, { event: isMeta ? "fixes_meta" : "fixes_bundle", status: 404, hit: false });
+      return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    }
+    const sha = obj.customMetadata?.sha256;
+    const etag = !isMeta && sha ? `"${sha}"` : obj.httpEtag;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": isMeta ? "public, max-age=60, s-maxage=300" : "public, max-age=3600, s-maxage=86400",
+      ETag: etag,
+      ...(sha ? { "X-Content-Sha256": sha } : {}),
+    };
+    if (request.headers.get("If-None-Match") === etag) {
+      logEvent(request, startedAt, { event: isMeta ? "fixes_meta" : "fixes_bundle", status: 304, hit: true });
+      return new Response(null, { status: 304, headers });
+    }
+    logEvent(request, startedAt, {
+      event: isMeta ? "fixes_meta" : "fixes_bundle",
+      status: 200,
+      hit: true,
+      bytes: obj.size,
+    });
+    const body = method === "HEAD" ? null : (obj as R2ObjectBody).body;
+    const res = new Response(body, { status: 200, headers });
+    if (edgeCache) await edgeCache.put(request, res.clone());
+    return res;
   }
 
   // Public GET /v1/foz/:bucket/index.json
@@ -1111,6 +1146,60 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         bytes: size,
         submissions: meta.submissions,
         signed: Boolean(meta.signature),
+        keyId: meta.keyId,
+      });
+      return json({ ok: true, meta }, 200);
+    }
+
+    if (method === "PUT" && path === "/internal/fixes/v1") {
+      const signing = parsePoolSigning({
+        updatedAt: request.headers.get("X-Amphora-Updated-At"),
+        signature: request.headers.get("X-Amphora-Signature"),
+        keyId: request.headers.get("X-Amphora-Key-Id"),
+      });
+      if (!signing.ok) return json({ error: signing.error }, 400);
+      if (!signing.value.signature || !signing.value.keyId || !signing.value.updatedAt) {
+        return json({ error: "X-Amphora-Signature, X-Amphora-Key-Id, and X-Amphora-Updated-At are required" }, 400);
+      }
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      if (bytes.byteLength < 2 || bytes.byteLength > 1024 * 1024) {
+        return json({ error: "invalid fixes bundle size" }, 400);
+      }
+      let parsed: { format?: unknown; fixes?: unknown };
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(bytes)) as { format?: unknown; fixes?: unknown };
+      } catch {
+        return json({ error: "invalid JSON body" }, 400);
+      }
+      if (parsed.format !== 1 || !Array.isArray(parsed.fixes)) {
+        return json({ error: "fixes bundle must have format=1 and fixes array" }, 400);
+      }
+      const sha = await sha256Hex(bytes);
+      const declaredSha = request.headers.get("X-Content-Sha256")?.trim().toLowerCase();
+      if (declaredSha && declaredSha !== sha) {
+        return json({ error: "X-Content-Sha256 mismatch" }, 400);
+      }
+      const meta = {
+        format: 1,
+        sha256: sha,
+        size: bytes.byteLength,
+        updatedAt: signing.value.updatedAt,
+        signature: signing.value.signature,
+        keyId: signing.value.keyId,
+      };
+      await env.CACHE_BUCKET.put("fixes/v1.json", bytes, {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+        customMetadata: { sha256: sha, updatedAt: meta.updatedAt },
+      });
+      await env.CACHE_BUCKET.put("fixes/v1.meta.json", JSON.stringify(meta), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+        customMetadata: { sha256: sha, updatedAt: meta.updatedAt },
+      });
+      logEvent(request, startedAt, {
+        event: "internal_fixes_publish",
+        status: 200,
+        bytes: bytes.byteLength,
+        fixes: parsed.fixes.length,
         keyId: meta.keyId,
       });
       return json({ ok: true, meta }, 200);

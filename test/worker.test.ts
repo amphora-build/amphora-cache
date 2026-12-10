@@ -726,3 +726,110 @@ test("submit accepts X-Amphora-Device and legacy X-Amphora-Gpu", async () => {
     assert.equal(head?.customMetadata?.device, expected);
   }
 });
+
+test("per-game fixes publish, serve, ETag 304, and validation", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+
+  // Missing before publish
+  assert.equal((await handleRequest(new Request("https://cache.test/v1/fixes/v1.meta.json"), env)).status, 404);
+
+  const bundleBytes = new TextEncoder().encode(
+    JSON.stringify({
+      format: 1,
+      updatedAt: SIGNED_AT,
+      fixes: [
+        {
+          match: { steamAppId: 250900 },
+          values: { "fex.tso": "off" },
+          reason: "Faster archive decompression",
+          source: "Y700 verified",
+        },
+      ],
+    }),
+  );
+  const sha = await sha256Hex(bundleBytes);
+
+  // Unauthorized and unsigned rejected
+  assert.equal(
+    (await handleRequest(new Request("https://cache.test/internal/fixes/v1", { method: "PUT", body: bundleBytes }), env))
+      .status,
+    401,
+  );
+  assert.equal(
+    (
+      await handleRequest(
+        new Request("https://cache.test/internal/fixes/v1", {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${env.MERGE_TOKEN}` },
+          body: bundleBytes,
+        }),
+        env,
+      )
+    ).status,
+    400,
+  );
+
+  // Valid signed publish
+  const pub = await handleRequest(
+    new Request("https://cache.test/internal/fixes/v1", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${env.MERGE_TOKEN}`,
+        "X-Content-Sha256": sha,
+        "X-Amphora-Updated-At": SIGNED_AT,
+        "X-Amphora-Signature": SIGNATURE,
+        "X-Amphora-Key-Id": KEY_ID,
+      },
+      body: bundleBytes,
+    }),
+    env,
+  );
+  assert.equal(pub.status, 200);
+
+  // Serve meta and bundle
+  const metaRes = await handleRequest(new Request("https://cache.test/v1/fixes/v1.meta.json"), env);
+  assert.equal(metaRes.status, 200);
+  const meta = (await metaRes.json()) as {
+    format: number;
+    sha256: string;
+    size: number;
+    updatedAt: string;
+    signature: string;
+    keyId: string;
+  };
+  assert.deepEqual(meta, {
+    format: 1,
+    sha256: sha,
+    size: bundleBytes.byteLength,
+    updatedAt: SIGNED_AT,
+    signature: SIGNATURE,
+    keyId: KEY_ID,
+  });
+
+  const bundleRes = await handleRequest(new Request("https://cache.test/v1/fixes/v1.json"), env);
+  assert.equal(bundleRes.status, 200);
+  assert.equal(bundleRes.headers.get("X-Content-Sha256"), sha);
+  const etag = bundleRes.headers.get("ETag")!;
+  assert.equal(etag, `"${sha}"`);
+  assert.equal(
+    (
+      await handleRequest(
+        new Request("https://cache.test/v1/fixes/v1.json", { headers: { "If-None-Match": etag } }),
+        env,
+      )
+    ).status,
+    304,
+  );
+
+  // REMOTE_DISABLED kill switch returns 503
+  assert.equal(
+    (
+      await handleRequest(
+        new Request("https://cache.test/v1/fixes/v1.meta.json"),
+        { ...env, REMOTE_DISABLED: "true" },
+      )
+    ).status,
+    503,
+  );
+});

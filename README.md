@@ -13,6 +13,7 @@ Cloudflare Worker + R2 + GitHub Actions crowdsourced shader cache pool for [Amph
   - `GET /v1/foz/:bucket/:gameId.meta.json` — latest pool SHA-256, size, update timestamp, and Ed25519 `signature` / `keyId`
   - `GET /v1/foz/:bucket/:gameId.foz` — stream merged `.foz` (up to 256 MiB per game pool; `ETag` / `304`, `X-Content-Sha256`)
   - `POST /v1/foz/:bucket/:gameId/submit` — optional `X-Amphora-Device` (legacy `X-Amphora-Gpu` still accepted); validate `\x81FOSSILIZEDB` header, size (≤ 95 MiB zero-memory streaming via `FixedLengthStream` + R2 native SHA-256 with `X-Content-Sha256`, ≤ 16 MiB buffered fallback), SHA-256 dedupe, rate limit, and queue into R2 `inbox/`
+  - `GET /v1/fixes/v1.meta.json` & `GET /v1/fixes/v1.json` — Ed25519-signed maintained per-game fixes catalog (`amphora-fixes-v1\n{format}\n{sha256_lower}\n{size}\n{updatedAt}`), published via `PUT /internal/fixes/v1` (`scripts/publish-fixes.py`)
   - `GET /internal/stats` & `REMOTE_DISABLED` / `SUBMIT_DISABLED` kill switches — R2 quota monitoring and instant service circuit-breaking
 - **GitHub Actions (`.github/workflows/merge.yml`)**: periodically validates pending `inbox/` files with `fossilize-list`, merges & deduplicates via Valve's `fossilize-merge-db` (up to 256 MiB per pool via R2 multipart uploads, 8 GiB total pool cap), Ed25519-signs and publishes updated pools to R2, and cleans merged inbox entries.
 
