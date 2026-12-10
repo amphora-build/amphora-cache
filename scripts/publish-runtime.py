@@ -138,7 +138,8 @@ def main() -> int:
     if args.if_changed:
         live_url = f"{args.base_url.rstrip('/')}/v1/runtime/p{protocol}.json"
         try:
-            with urllib.request.urlopen(live_url, timeout=15) as resp:
+            live_req = urllib.request.Request(live_url, headers={"User-Agent": "amphora-cache-publisher/1"})
+            with urllib.request.urlopen(live_req, timeout=15) as resp:
                 live = json.loads(resp.read().decode("utf-8"))
             live_cmp = {k: v for k, v in live.items() if k != "updatedAt"}
             local_cmp = {k: v for k, v in parsed.items() if k != "updatedAt"}
@@ -186,6 +187,7 @@ def main() -> int:
         method="PUT",
         headers={
             "Authorization": f"Bearer {token}",
+            "User-Agent": "amphora-cache-publisher/1",
             "Content-Type": "application/json; charset=utf-8",
             "X-Content-Sha256": sha,
             "X-Amphora-Updated-At": updated_at,
