@@ -332,7 +332,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     method === "GET" &&
     (path.startsWith("/v1/foz/") || path.startsWith("/v1/fixes/") || path.startsWith("/v1/runtime/"));
   const edgeCache = isCacheableGet && typeof caches !== "undefined" && "default" in caches ? caches.default : null;
-  if (edgeCache && !request.headers.get("If-None-Match")) {
+  const bypassEdgeCache = (request.headers.get("Cache-Control") ?? "").includes("no-cache");
+  if (edgeCache && !bypassEdgeCache && !request.headers.get("If-None-Match")) {
     const cached = await edgeCache.match(request);
     if (cached) {
       logEvent(request, startedAt, { event: "edge_cache_hit", status: cached.status });
@@ -358,9 +359,12 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     }
     const sha = obj.customMetadata?.sha256;
     const etag = !isMeta && sha ? `"${sha}"` : obj.httpEtag;
+    const requestedSha = url.searchParams.get("sha")?.trim().toLowerCase();
+    const isImmutableFetch = !isMeta && Boolean(sha && requestedSha && requestedSha === sha);
     const headers: Record<string, string> = {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": isMeta ? "public, max-age=60, s-maxage=300" : "public, max-age=3600, s-maxage=86400",
+      // Keep mutable .meta.json and .json on the same short TTL so edge cache never pairs fresh meta with a stale body.
+      "Cache-Control": isImmutableFetch ? "public, max-age=3600, s-maxage=86400, immutable" : "public, max-age=60, s-maxage=60",
       ETag: etag,
       ...(sha ? { "X-Content-Sha256": sha } : {}),
     };
@@ -397,9 +401,12 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     }
     const sha = obj.customMetadata?.sha256;
     const etag = !isMeta && sha ? `"${sha}"` : obj.httpEtag;
+    const requestedSha = url.searchParams.get("sha")?.trim().toLowerCase();
+    const isImmutableFetch = !isMeta && Boolean(sha && requestedSha && requestedSha === sha);
     const headers: Record<string, string> = {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": isMeta ? "public, max-age=60, s-maxage=300" : "public, max-age=3600, s-maxage=86400",
+      // Keep mutable .meta.json and .json on the same short TTL so edge cache never pairs fresh meta with a stale body.
+      "Cache-Control": isImmutableFetch ? "public, max-age=3600, s-maxage=86400, immutable" : "public, max-age=60, s-maxage=60",
       ETag: etag,
       ...(sha ? { "X-Content-Sha256": sha } : {}),
     };
@@ -1267,6 +1274,12 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         httpMetadata: { contentType: "application/json; charset=utf-8" },
         customMetadata: { sha256: sha, updatedAt: meta.updatedAt, id: parsed.id },
       });
+      if (typeof caches !== "undefined" && "default" in caches) {
+        await Promise.all([
+          caches.default.delete(new Request(`${url.origin}/v1/runtime/p${protocol}.json`)),
+          caches.default.delete(new Request(`${url.origin}/v1/runtime/p${protocol}.meta.json`)),
+        ]);
+      }
       logEvent(request, startedAt, {
         event: "internal_runtime_publish",
         protocol,
@@ -1322,6 +1335,12 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         httpMetadata: { contentType: "application/json; charset=utf-8" },
         customMetadata: { sha256: sha, updatedAt: meta.updatedAt },
       });
+      if (typeof caches !== "undefined" && "default" in caches) {
+        await Promise.all([
+          caches.default.delete(new Request(`${url.origin}/v1/fixes/v1.json`)),
+          caches.default.delete(new Request(`${url.origin}/v1/fixes/v1.meta.json`)),
+        ]);
+      }
       logEvent(request, startedAt, {
         event: "internal_fixes_publish",
         status: 200,
