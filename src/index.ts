@@ -313,6 +313,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         submit: "POST /v1/foz/:bucket/:gameId/submit",
         fixesMeta: "/v1/fixes/v1.meta.json",
         fixesBundle: "/v1/fixes/v1.json",
+        runtimeMeta: "/v1/runtime/p:protocol.meta.json",
+        runtimeManifest: "/v1/runtime/p:protocol.json",
       },
     });
     logEvent(request, startedAt, { event: "health", status: 200 });
@@ -325,8 +327,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return json({ error: "remote cache disabled" }, 503, { "Cache-Control": "no-store" });
   }
 
-  // Edge Cache lookup for public GET /v1/foz/* and /v1/fixes/*
-  const isCacheableGet = method === "GET" && (path.startsWith("/v1/foz/") || path.startsWith("/v1/fixes/"));
+  // Edge Cache lookup for public GET /v1/foz/*, /v1/fixes/*, and /v1/runtime/*
+  const isCacheableGet =
+    method === "GET" &&
+    (path.startsWith("/v1/foz/") || path.startsWith("/v1/fixes/") || path.startsWith("/v1/runtime/"));
   const edgeCache = isCacheableGet && typeof caches !== "undefined" && "default" in caches ? caches.default : null;
   if (edgeCache && !request.headers.get("If-None-Match")) {
     const cached = await edgeCache.match(request);
@@ -334,6 +338,52 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       logEvent(request, startedAt, { event: "edge_cache_hit", status: cached.status });
       return cached;
     }
+  }
+
+  // Public GET/HEAD /v1/runtime/p:protocol.meta.json and /v1/runtime/p:protocol.json
+  const runtimeMatch = path.match(/^\/v1\/runtime\/p([1-9][0-9]{0,2})(\.meta)?\.json$/);
+  if (runtimeMatch && (method === "GET" || method === "HEAD")) {
+    const protocol = Number(runtimeMatch[1]);
+    const isMeta = Boolean(runtimeMatch[2]);
+    const key = isMeta ? `runtime/p${protocol}.meta.json` : `runtime/p${protocol}.json`;
+    const obj = method === "HEAD" ? await env.CACHE_BUCKET.head(key) : await env.CACHE_BUCKET.get(key);
+    if (!obj) {
+      logEvent(request, startedAt, {
+        event: isMeta ? "runtime_meta" : "runtime_manifest",
+        protocol,
+        status: 404,
+        hit: false,
+      });
+      return json({ error: "not found" }, 404, { "Cache-Control": "public, max-age=60" });
+    }
+    const sha = obj.customMetadata?.sha256;
+    const etag = !isMeta && sha ? `"${sha}"` : obj.httpEtag;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": isMeta ? "public, max-age=60, s-maxage=300" : "public, max-age=3600, s-maxage=86400",
+      ETag: etag,
+      ...(sha ? { "X-Content-Sha256": sha } : {}),
+    };
+    if (request.headers.get("If-None-Match") === etag) {
+      logEvent(request, startedAt, {
+        event: isMeta ? "runtime_meta" : "runtime_manifest",
+        protocol,
+        status: 304,
+        hit: true,
+      });
+      return new Response(null, { status: 304, headers });
+    }
+    logEvent(request, startedAt, {
+      event: isMeta ? "runtime_meta" : "runtime_manifest",
+      protocol,
+      status: 200,
+      hit: true,
+      bytes: obj.size,
+    });
+    const body = method === "HEAD" ? null : (obj as R2ObjectBody).body;
+    const res = new Response(body, { status: 200, headers });
+    if (edgeCache) await edgeCache.put(request, res.clone());
+    return res;
   }
 
   // Public GET/HEAD /v1/fixes/v1.meta.json and /v1/fixes/v1.json
@@ -1146,6 +1196,83 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         bytes: size,
         submissions: meta.submissions,
         signed: Boolean(meta.signature),
+        keyId: meta.keyId,
+      });
+      return json({ ok: true, meta }, 200);
+    }
+
+    const putRuntimeMatch = path.match(/^\/internal\/runtime\/p([1-9][0-9]{0,2})$/);
+    if (putRuntimeMatch && method === "PUT") {
+      const protocol = Number(putRuntimeMatch[1]);
+      const signing = parsePoolSigning({
+        updatedAt: request.headers.get("X-Amphora-Updated-At"),
+        signature: request.headers.get("X-Amphora-Signature"),
+        keyId: request.headers.get("X-Amphora-Key-Id"),
+      });
+      if (!signing.ok) return json({ error: signing.error }, 400);
+      if (!signing.value.signature || !signing.value.keyId || !signing.value.updatedAt) {
+        return json({ error: "X-Amphora-Signature, X-Amphora-Key-Id, and X-Amphora-Updated-At are required" }, 400);
+      }
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      if (bytes.byteLength < 2 || bytes.byteLength > 256 * 1024) {
+        return json({ error: "invalid runtime manifest size" }, 400);
+      }
+      let parsed: {
+        format?: unknown;
+        protocol?: unknown;
+        id?: unknown;
+        runtime?: { name?: unknown; url?: unknown; sha256?: unknown };
+        components?: unknown;
+      };
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(bytes)) as typeof parsed;
+      } catch {
+        return json({ error: "invalid JSON body" }, 400);
+      }
+      if (
+        parsed.format !== 1 ||
+        parsed.protocol !== protocol ||
+        typeof parsed.id !== "string" ||
+        !parsed.id.trim() ||
+        !parsed.runtime ||
+        typeof parsed.runtime.name !== "string" ||
+        typeof parsed.runtime.url !== "string" ||
+        !parsed.runtime.url.startsWith("https://") ||
+        typeof parsed.runtime.sha256 !== "string" ||
+        !SHA256_RE.test(parsed.runtime.sha256.toLowerCase()) ||
+        !Array.isArray(parsed.components)
+      ) {
+        return json({ error: "invalid runtime channel manifest" }, 400);
+      }
+      const sha = await sha256Hex(bytes);
+      const declaredSha = request.headers.get("X-Content-Sha256")?.trim().toLowerCase();
+      if (declaredSha && declaredSha !== sha) {
+        return json({ error: "X-Content-Sha256 mismatch" }, 400);
+      }
+      const meta = {
+        format: 1,
+        protocol,
+        id: parsed.id,
+        sha256: sha,
+        size: bytes.byteLength,
+        updatedAt: signing.value.updatedAt,
+        signature: signing.value.signature,
+        keyId: signing.value.keyId,
+      };
+      await env.CACHE_BUCKET.put(`runtime/p${protocol}.json`, bytes, {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+        customMetadata: { sha256: sha, updatedAt: meta.updatedAt, id: parsed.id },
+      });
+      await env.CACHE_BUCKET.put(`runtime/p${protocol}.meta.json`, JSON.stringify(meta), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+        customMetadata: { sha256: sha, updatedAt: meta.updatedAt, id: parsed.id },
+      });
+      logEvent(request, startedAt, {
+        event: "internal_runtime_publish",
+        protocol,
+        id: parsed.id,
+        status: 200,
+        bytes: bytes.byteLength,
         keyId: meta.keyId,
       });
       return json({ ok: true, meta }, 200);

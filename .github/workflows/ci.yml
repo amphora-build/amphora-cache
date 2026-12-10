@@ -17,7 +17,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - run: python3 -m py_compile scripts/merge-inbox.py
+      - run: python3 -m py_compile scripts/*.py
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
   deploy:

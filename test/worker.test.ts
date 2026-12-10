@@ -833,3 +833,114 @@ test("per-game fixes publish, serve, ETag 304, and validation", async () => {
     503,
   );
 });
+
+test("runtime channel publish, serve, ETag 304, and protocol validation", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+
+  assert.equal((await handleRequest(new Request("https://cache.test/v1/runtime/p1.meta.json"), env)).status, 404);
+
+  const manifestBytes = new TextEncoder().encode(
+    JSON.stringify({
+      format: 1,
+      protocol: 1,
+      id: "2026.12-m3.25",
+      updatedAt: SIGNED_AT,
+      runtime: {
+        name: "amphora-wine-test",
+        url: "https://github.com/amphora-build/amphora-engine/releases/download/amphora-wine-test/amphora-wine-test.tar.xz",
+        sha256: "a".repeat(64),
+        size: 1000,
+        files: 10,
+        bytes: 2000,
+      },
+      components: ["wine", "fex", "dxvk", "vkd3d", "mesa", "opengl", "audio", "media"],
+      notes: "Mesa update",
+    }),
+  );
+  const sha = await sha256Hex(manifestBytes);
+
+  // Protocol mismatch rejected (p2 route vs protocol=1 body)
+  assert.equal(
+    (
+      await handleRequest(
+        new Request("https://cache.test/internal/runtime/p2", {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${env.MERGE_TOKEN}`,
+            "X-Content-Sha256": sha,
+            "X-Amphora-Updated-At": SIGNED_AT,
+            "X-Amphora-Signature": SIGNATURE,
+            "X-Amphora-Key-Id": KEY_ID,
+          },
+          body: manifestBytes,
+        }),
+        env,
+      )
+    ).status,
+    400,
+  );
+
+  // Valid signed publish on p1
+  const pub = await handleRequest(
+    new Request("https://cache.test/internal/runtime/p1", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${env.MERGE_TOKEN}`,
+        "X-Content-Sha256": sha,
+        "X-Amphora-Updated-At": SIGNED_AT,
+        "X-Amphora-Signature": SIGNATURE,
+        "X-Amphora-Key-Id": KEY_ID,
+      },
+      body: manifestBytes,
+    }),
+    env,
+  );
+  assert.equal(pub.status, 200);
+
+  const metaRes = await handleRequest(new Request("https://cache.test/v1/runtime/p1.meta.json"), env);
+  assert.equal(metaRes.status, 200);
+  const meta = (await metaRes.json()) as {
+    format: number;
+    protocol: number;
+    id: string;
+    sha256: string;
+    size: number;
+    updatedAt: string;
+    signature: string;
+    keyId: string;
+  };
+  assert.deepEqual(meta, {
+    format: 1,
+    protocol: 1,
+    id: "2026.12-m3.25",
+    sha256: sha,
+    size: manifestBytes.byteLength,
+    updatedAt: SIGNED_AT,
+    signature: SIGNATURE,
+    keyId: KEY_ID,
+  });
+
+  const bodyRes = await handleRequest(new Request("https://cache.test/v1/runtime/p1.json"), env);
+  assert.equal(bodyRes.status, 200);
+  assert.equal(bodyRes.headers.get("X-Content-Sha256"), sha);
+  const etag = bodyRes.headers.get("ETag")!;
+  assert.equal(
+    (
+      await handleRequest(
+        new Request("https://cache.test/v1/runtime/p1.json", { headers: { "If-None-Match": etag } }),
+        env,
+      )
+    ).status,
+    304,
+  );
+  assert.equal(
+    (
+      await handleRequest(
+        new Request("https://cache.test/v1/runtime/p1.meta.json"),
+        { ...env, REMOTE_DISABLED: "true" },
+      )
+    ).status,
+    503,
+  );
+});

@@ -3,17 +3,26 @@
 > [!NOTE]
 > Ongoing development lives under [`amphora-build`](https://github.com/amphora-build). The [`amphora-dev`](https://github.com/amphora-dev) organization is a frozen submission snapshot reserved for the **Kiroween 2026** hackathon.
 
-Cloudflare Worker + R2 + GitHub Actions crowdsourced shader cache pool for [Amphora](https://github.com/amphora-build/amphora).
+Cloudflare Worker + R2 + GitHub Actions signed content & cache service (`https://cache.amphora.build`) for [Amphora](https://github.com/amphora-build/amphora).
 
-## Architecture
+## Architecture (3 Parallel Signed Channels)
 
-- **Cloudflare R2 (`amphora-cache`)**: stores merged GPU-agnostic Fossilize `.foz` pipeline databases (`pool/foz/<bucket>/<gameId>.foz`), per-game metadata, per-bucket `index.json`, and incoming user uploads (`inbox/foz/<bucket>/<gameId>/<sha256>.foz`).
+All three public channels share one Cloudflare Worker, one R2 bucket (`amphora-cache`), one Ed25519 signing key (`amphora-cache-2026-12`), and one kill switch (`REMOTE_DISABLED`):
+
+1. **Runtime Channel (`/v1/runtime/p:protocol.{meta.json,json}`)** — protocol-scoped Wine/FEX/DXVK/vkd3d/Turnip + Wine Mono manifests so compatible runtime updates ship independently of APK releases (`PUT /internal/runtime/p:protocol`, `scripts/publish-runtime.py`, `.github/workflows/publish-runtime.yml`).
+   - Signing payload: `amphora-runtime-v1\n{protocol}\n{format}\n{sha256_lower}\n{size}\n{updatedAt}`
+2. **Per-Game Fixes Channel (`/v1/fixes/v1.{meta.json,json}`)** — curated `SettingsCatalog` per-game overrides synced from `amphora-build/amphora/fixes/*.json` (`PUT /internal/fixes/v1`, `scripts/publish-fixes.py`, `.github/workflows/publish-fixes.yml`).
+   - Signing payload: `amphora-fixes-v1\n{format}\n{sha256_lower}\n{size}\n{updatedAt}`
+3. **Shader Cache Pool (`/v1/foz/:bucket/...`)** — crowdsourced GPU-agnostic Fossilize `.foz` databases (`index.json`, `:gameId.meta.json`, `:gameId.foz`, `POST :gameId/submit`), merged every 6 hours by `.github/workflows/merge.yml`.
+   - Signing payload: `amphora-foz-v1\n{bucket}\n{gameId}\n{sha256_lower}\n{size}\n{updatedAt}`
+
 - **Cloudflare Worker (`https://cache.amphora.build`)**:
+  - `GET/HEAD /v1/runtime/p:protocol.meta.json` & `/v1/runtime/p:protocol.json`
+  - `GET/HEAD /v1/fixes/v1.meta.json` & `/v1/fixes/v1.json`
   - `GET /v1/foz/:bucket/index.json` — bucket catalog
   - `GET /v1/foz/:bucket/:gameId.meta.json` — latest pool SHA-256, size, update timestamp, and Ed25519 `signature` / `keyId`
   - `GET /v1/foz/:bucket/:gameId.foz` — stream merged `.foz` (up to 256 MiB per game pool; `ETag` / `304`, `X-Content-Sha256`)
   - `POST /v1/foz/:bucket/:gameId/submit` — optional `X-Amphora-Device` (legacy `X-Amphora-Gpu` still accepted); validate `\x81FOSSILIZEDB` header, size (≤ 95 MiB zero-memory streaming via `FixedLengthStream` + R2 native SHA-256 with `X-Content-Sha256`, ≤ 16 MiB buffered fallback), SHA-256 dedupe, rate limit, and queue into R2 `inbox/`
-  - `GET /v1/fixes/v1.meta.json` & `GET /v1/fixes/v1.json` — Ed25519-signed maintained per-game fixes catalog (`amphora-fixes-v1\n{format}\n{sha256_lower}\n{size}\n{updatedAt}`), published via `PUT /internal/fixes/v1` (`scripts/publish-fixes.py`)
   - `GET /internal/stats` & `REMOTE_DISABLED` / `SUBMIT_DISABLED` kill switches — R2 quota monitoring and instant service circuit-breaking
 - **GitHub Actions (`.github/workflows/merge.yml`)**: periodically validates pending `inbox/` files with `fossilize-list`, merges & deduplicates via Valve's `fossilize-merge-db` (up to 256 MiB per pool via R2 multipart uploads, 8 GiB total pool cap), Ed25519-signs and publishes updated pools to R2, and cleans merged inbox entries.
 

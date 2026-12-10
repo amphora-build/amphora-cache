@@ -1,0 +1,51 @@
+name: Publish Per-Game Fixes
+
+on:
+  workflow_dispatch:
+    inputs:
+      amphora_ref:
+        description: "Git ref of amphora-build/amphora to bundle fixes from"
+        type: string
+        default: main
+      dry_run:
+        description: "Sign and print metadata without publishing to R2"
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [publish-fixes]
+
+concurrency:
+  group: publish-fixes
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      AMPHORA_CACHE_URL: https://cache.amphora.build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout amphora fixes source
+        uses: actions/checkout@v4
+        with:
+          repository: amphora-build/amphora
+          ref: ${{ inputs.amphora_ref || 'main' }}
+          path: amphora-src
+
+      - name: Validate and bundle fixes/*.json
+        run: |
+          python3 amphora-src/tools/sync-fixes.py --check
+          python3 amphora-src/tools/sync-fixes.py --bundle out/v1.json
+
+      - name: Sign and publish to cache.amphora.build/v1/fixes/
+        env:
+          MERGE_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          SIGNING_PRIVATE_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
+          SIGNING_KEY_ID: amphora-cache-2026-12
+        run: |
+          args=(--bundle out/v1.json)
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/publish-fixes.py "${args[@]}"
