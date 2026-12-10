@@ -120,8 +120,17 @@ def _bundle_from_fixes_dir(fixes_dir: pathlib.Path, updated_at: str) -> bytes:
     fixes = []
     for path in sorted(p for p in fixes_dir.glob("*.json") if p.is_file()):
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or not raw.get("match") or not raw.get("values") or not raw.get("reason"):
+        if not isinstance(raw, dict) or not raw.get("match") or not raw.get("reason"):
             raise ValueError(f"invalid fix file: {path}")
+        values = raw.get("values")
+        if values is None:
+            raw["values"] = {}
+            values = {}
+        if not isinstance(values, dict):
+            raise ValueError(f"invalid fix values in {path}")
+        has_action = any(raw.get(k) for k in ("registry", "iniPatches", "exeRewrite", "addons"))
+        if not values and not has_action:
+            raise ValueError(f"fix has neither values nor actions: {path}")
         fixes.append(raw)
     bundle = {"format": FIXES_FORMAT, "updatedAt": updated_at, "fixes": fixes}
     return (json.dumps(bundle, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
+import tempfile
 import unittest
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -43,6 +45,32 @@ class PublishFixesSigningTest(unittest.TestCase):
         self.assertEqual(signed["keyId"], merge_mod.DEFAULT_KEY_ID)
         self.assertTrue(pub_mod.verify_fixes_signature(1, sha, size, updated_at, signed["signature"], pub_pem))
         self.assertFalse(pub_mod.verify_fixes_signature(1, sha, size + 1, updated_at, signed["signature"], pub_pem))
+
+    def test_bundle_from_fixes_dir_accepts_action_only_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixes_dir = pathlib.Path(tmp)
+            (fixes_dir / "action-only.json").write_text(
+                json.dumps(
+                    {
+                        "match": {"steamAppId": 250900},
+                        "exeRewrite": {"from": "Launcher.exe", "to": "Game.exe"},
+                        "reason": "Skip broken launcher",
+                        "source": "test",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bundle = json.loads(pub_mod._bundle_from_fixes_dir(fixes_dir, "2026-12-10T06:00:00Z").decode("utf-8"))
+            self.assertEqual(len(bundle["fixes"]), 1)
+            self.assertEqual(bundle["fixes"][0]["values"], {})
+            self.assertEqual(bundle["fixes"][0]["exeRewrite"]["to"], "Game.exe")
+
+            (fixes_dir / "empty.json").write_text(
+                json.dumps({"match": {"steamAppId": 1}, "values": {}, "reason": "Empty", "source": "test"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                pub_mod._bundle_from_fixes_dir(fixes_dir, "2026-12-10T06:00:00Z")
 
 
 if __name__ == "__main__":
