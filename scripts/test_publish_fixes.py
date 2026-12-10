@@ -60,7 +60,11 @@ class PublishFixesSigningTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            bundle = json.loads(pub_mod._bundle_from_fixes_dir(fixes_dir, "2026-12-10T06:00:00Z").decode("utf-8"))
+            raw_bundle = pub_mod._bundle_from_fixes_dir(fixes_dir, "2026-12-10T06:00:00Z").decode("utf-8")
+            # Published OTA bundle stays compact (single-line JSON without indent whitespace).
+            self.assertEqual(raw_bundle.count("\n"), 1)
+            self.assertNotIn("\n  ", raw_bundle)
+            bundle = json.loads(raw_bundle)
             self.assertEqual(len(bundle["fixes"]), 1)
             self.assertEqual(bundle["fixes"][0]["values"], {})
             self.assertEqual(bundle["fixes"][0]["exeRewrite"]["to"], "Game.exe")

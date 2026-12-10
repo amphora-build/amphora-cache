@@ -133,7 +133,7 @@ def _bundle_from_fixes_dir(fixes_dir: pathlib.Path, updated_at: str) -> bytes:
             raise ValueError(f"fix has neither values nor actions: {path}")
         fixes.append(raw)
     bundle = {"format": FIXES_FORMAT, "updatedAt": updated_at, "fixes": fixes}
-    return (json.dumps(bundle, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return (json.dumps(bundle, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def main() -> int:
