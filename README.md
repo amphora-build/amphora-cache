@@ -44,6 +44,18 @@ amphora-foz-v1\n{bucket}\n{gameId}\n{sha256_lower}\n{size}\n{updatedAt}
 
 Buckets partition by translation-layer major versions only (e.g. `dxvk3-vkd3d3`), **not** by GPU model or Turnip version. Each Amphora device runs `fossilize-replay` locally against its own Turnip GPU driver before launch.
 
+## Reusable GitHub Actions & Workflows (Event-Driven, No Polling)
+
+Other repositories (such as `amphora-build/amphora` or third-party SDK hosts running their own `amphora-cache` Worker) can publish on `push` directly without cron polling, using either:
+
+- **Composite Actions** (in your own job after `actions/checkout`):
+  - `amphora-build/amphora-cache/.github/actions/publish-fixes@main` (`fixes-dir` or `bundle`)
+  - `amphora-build/amphora-cache/.github/actions/publish-runtime@main` (`recipe` or `manifest`)
+- **Reusable Workflows (`workflow_call`)**:
+  - `amphora-build/amphora-cache/.github/workflows/publish-fixes.yml@main`
+  - `amphora-build/amphora-cache/.github/workflows/publish-runtime.yml@main`
+- **`repository_dispatch`** (`publish-fixes` / `publish-runtime`): when the signing key stays exclusively inside `amphora-cache` and the caller only holds a minimal dispatch token.
+
 ## Local Development
 
 ```bash

@@ -114,9 +114,24 @@ def verify_fixes_signature(
     return rc == 0
 
 
+def _bundle_from_fixes_dir(fixes_dir: pathlib.Path, updated_at: str) -> bytes:
+    if not fixes_dir.is_dir():
+        raise ValueError(f"fixes directory not found: {fixes_dir}")
+    fixes = []
+    for path in sorted(p for p in fixes_dir.glob("*.json") if p.is_file()):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not raw.get("match") or not raw.get("values") or not raw.get("reason"):
+            raise ValueError(f"invalid fix file: {path}")
+        fixes.append(raw)
+    bundle = {"format": FIXES_FORMAT, "updatedAt": updated_at, "fixes": fixes}
+    return (json.dumps(bundle, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sign and publish Amphora per-game fixes bundle (v1.json).")
-    parser.add_argument("--bundle", type=pathlib.Path, required=True, help="Path to v1.json produced by sync-fixes.py --bundle")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--bundle", type=pathlib.Path, help="Path to v1.json produced by sync-fixes.py --bundle")
+    src.add_argument("--fixes-dir", type=pathlib.Path, help="Directory of per-game fixes/*.json to bundle and publish")
     parser.add_argument("--base-url", default=os.environ.get("AMPHORA_CACHE_URL", "https://cache.amphora.build"))
     parser.add_argument("--key-id", default=os.environ.get("SIGNING_KEY_ID", ""))
     parser.add_argument("--if-changed", action="store_true", help="Skip publish when live fixes array is already identical")
@@ -124,7 +139,11 @@ def main() -> int:
     args = parser.parse_args()
 
     mod = _load_merge_module()
-    raw_bytes = args.bundle.read_bytes()
+    raw_bytes = (
+        args.bundle.read_bytes()
+        if args.bundle is not None
+        else _bundle_from_fixes_dir(args.fixes_dir, mod.utc_now_iso())
+    )
     parsed = json.loads(raw_bytes.decode("utf-8"))
     if parsed.get("format") != FIXES_FORMAT or not isinstance(parsed.get("fixes"), list):
         print("ERROR: bundle must be JSON with format=1 and a fixes array", file=sys.stderr)

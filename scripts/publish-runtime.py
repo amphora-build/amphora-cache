@@ -118,9 +118,32 @@ def verify_runtime_signature(
     return rc == 0
 
 
+def _manifest_from_recipe(recipe_path: pathlib.Path, protocol: int, updated_at: str, notes: str) -> bytes:
+    recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
+    if recipe.get("format") != RUNTIME_FORMAT or not recipe.get("id") or not recipe.get("runtime"):
+        raise ValueError(f"invalid recipe.json: {recipe_path}")
+    manifest: dict[str, object] = {
+        "format": RUNTIME_FORMAT,
+        "protocol": protocol,
+        "id": str(recipe["id"]).strip(),
+        "updatedAt": updated_at,
+        "runtime": recipe["runtime"],
+        "components": recipe.get("components", []),
+    }
+    if recipe.get("mono") is not None:
+        manifest["mono"] = recipe["mono"]
+    if notes.strip():
+        manifest["notes"] = notes.strip()
+    return (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sign and publish Amphora runtime channel manifest (p<N>.json).")
-    parser.add_argument("--manifest", type=pathlib.Path, required=True, help="Path to p<N>.json runtime manifest")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--manifest", type=pathlib.Path, help="Path to p<N>.json runtime manifest")
+    src.add_argument("--recipe", type=pathlib.Path, help="Path to recipe.json to export and publish")
+    parser.add_argument("--protocol", type=int, default=1, help="Protocol version when using --recipe (default: 1)")
+    parser.add_argument("--notes", default="", help="Optional release notes when using --recipe")
     parser.add_argument("--base-url", default=os.environ.get("AMPHORA_CACHE_URL", "https://cache.amphora.build"))
     parser.add_argument("--key-id", default=os.environ.get("SIGNING_KEY_ID", ""))
     parser.add_argument("--if-changed", action="store_true", help="Skip publish when live manifest content is identical")
@@ -128,7 +151,11 @@ def main() -> int:
     args = parser.parse_args()
 
     mod = _load_merge_module()
-    raw_bytes = args.manifest.read_bytes()
+    raw_bytes = (
+        args.manifest.read_bytes()
+        if args.manifest is not None
+        else _manifest_from_recipe(args.recipe, args.protocol, mod.utc_now_iso(), args.notes)
+    )
     parsed = json.loads(raw_bytes.decode("utf-8"))
     protocol = parsed.get("protocol")
     if parsed.get("format") != RUNTIME_FORMAT or not isinstance(protocol, int) or protocol < 1:

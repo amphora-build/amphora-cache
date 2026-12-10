@@ -1,12 +1,57 @@
 name: Publish Runtime Channel
 
 on:
-  schedule:
-    - cron: "20 * * * *"
+  workflow_call:
+    inputs:
+      source_repo:
+        description: "Repository holding recipe.json (owner/name)"
+        type: string
+        default: amphora-build/amphora
+      source_ref:
+        description: "Git ref to publish from"
+        type: string
+        default: main
+      recipe_path:
+        description: "Path to recipe.json inside source_repo"
+        type: string
+        default: sdk/src/main/assets/amphora/recipe.json
+      protocol:
+        description: "Host-to-wineandroid.drv protocol version (e.g. 1 -> p1.json)"
+        type: number
+        default: 1
+      notes:
+        description: "Optional human-readable release notes"
+        type: string
+        default: ""
+      cache_url:
+        description: "Target amphora-cache Worker URL"
+        type: string
+        default: https://cache.amphora.build
+      key_id:
+        description: "Ed25519 key identifier"
+        type: string
+        default: amphora-cache-2026-12
+      force:
+        description: "Publish even when live runtime manifest is unchanged"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Sign and print metadata without uploading"
+        type: boolean
+        default: false
+    secrets:
+      SIGNING_PRIVATE_KEY:
+        required: true
+      MERGE_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
-      amphora_ref:
-        description: "Git ref of amphora-build/amphora to export recipe.json from"
+      source_repo:
+        description: "Repository holding recipe.json (owner/name)"
+        type: string
+        default: amphora-build/amphora
+      source_ref:
+        description: "Git ref to publish from"
         type: string
         default: main
       protocol:
@@ -35,36 +80,25 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
-    env:
-      AMPHORA_CACHE_URL: https://cache.amphora.build
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout amphora recipe source
+      - name: Checkout recipe source
         uses: actions/checkout@v4
         with:
-          repository: amphora-build/amphora
-          ref: ${{ inputs.amphora_ref || 'main' }}
-          path: amphora-src
+          repository: ${{ inputs.source_repo || github.event.client_payload.source_repo || 'amphora-build/amphora' }}
+          ref: ${{ inputs.source_ref || github.event.client_payload.source_ref || 'main' }}
+          path: source-repo
 
-      - name: Export protocol-scoped runtime channel manifest
-        run: |
-          python3 amphora-src/tools/export-runtime-channel.py \
-            --protocol "${{ inputs.protocol || 1 }}" \
-            --notes "${{ inputs.notes }}" \
-            --output "out/p${{ inputs.protocol || 1 }}.json"
-
-      - name: Sign and publish to cache.amphora.build/v1/runtime/
-        env:
-          MERGE_TOKEN: ${{ secrets.MERGE_TOKEN }}
-          SIGNING_PRIVATE_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
-          SIGNING_KEY_ID: amphora-cache-2026-12
-        run: |
-          args=(--manifest "out/p${{ inputs.protocol || 1 }}.json")
-          if [ "${{ inputs.force }}" != "true" ]; then
-            args+=(--if-changed)
-          fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            args+=(--dry-run)
-          fi
-          python3 scripts/publish-runtime.py "${args[@]}"
+      - name: Publish runtime channel manifest
+        uses: ./.github/actions/publish-runtime
+        with:
+          recipe: source-repo/${{ inputs.recipe_path || github.event.client_payload.recipe_path || 'sdk/src/main/assets/amphora/recipe.json' }}
+          protocol: ${{ inputs.protocol || github.event.client_payload.protocol || 1 }}
+          notes: ${{ inputs.notes || github.event.client_payload.notes || '' }}
+          cache-url: ${{ inputs.cache_url || 'https://cache.amphora.build' }}
+          key-id: ${{ inputs.key_id || 'amphora-cache-2026-12' }}
+          signing-private-key: ${{ secrets.SIGNING_PRIVATE_KEY }}
+          merge-token: ${{ secrets.MERGE_TOKEN }}
+          if-changed: ${{ (inputs.force || github.event.client_payload.force) && 'false' || 'true' }}
+          dry-run: ${{ (inputs.dry_run || github.event.client_payload.dry_run) && 'true' || 'false' }}

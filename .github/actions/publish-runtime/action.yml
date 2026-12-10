@@ -1,0 +1,72 @@
+name: Publish Amphora Runtime Channel
+description: Export, Ed25519-sign, and publish a protocol-scoped runtime manifest to an amphora-cache Worker (/v1/runtime/p<N>).
+
+inputs:
+  recipe:
+    description: "Path to recipe.json to export (mutually exclusive with manifest)"
+    required: false
+    default: ""
+  manifest:
+    description: "Path to a pre-built p<N>.json manifest (mutually exclusive with recipe)"
+    required: false
+    default: ""
+  protocol:
+    description: "Host-to-wineandroid.drv protocol version (used with recipe)"
+    required: false
+    default: "1"
+  notes:
+    description: "Optional human-readable release summary"
+    required: false
+    default: ""
+  cache-url:
+    description: "Target amphora-cache Worker base URL"
+    required: false
+    default: "https://cache.amphora.build"
+  key-id:
+    description: "Ed25519 signing key identifier"
+    required: false
+    default: "amphora-cache-2026-12"
+  signing-private-key:
+    description: "PKCS#8 PEM Ed25519 signing private key"
+    required: true
+  merge-token:
+    description: "Bearer token for PUT /internal/runtime/p<N> (optional when dry-run=true)"
+    required: false
+    default: ""
+  if-changed:
+    description: "Skip publishing when live manifest content is already identical"
+    required: false
+    default: "true"
+  dry-run:
+    description: "Sign and print metadata without uploading"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Sign and publish runtime channel manifest
+      shell: bash
+      env:
+        AMPHORA_CACHE_URL: ${{ inputs.cache-url }}
+        SIGNING_KEY_ID: ${{ inputs.key-id }}
+        SIGNING_PRIVATE_KEY: ${{ inputs.signing-private-key }}
+        MERGE_TOKEN: ${{ inputs.merge-token }}
+      run: |
+        set -euo pipefail
+        args=()
+        if [ -n "${{ inputs.manifest }}" ]; then
+          args+=(--manifest "${{ inputs.manifest }}")
+        elif [ -n "${{ inputs.recipe }}" ]; then
+          args+=(--recipe "${{ inputs.recipe }}" --protocol "${{ inputs.protocol }}" --notes "${{ inputs.notes }}")
+        else
+          echo "ERROR: set either 'recipe' or 'manifest'" >&2
+          exit 1
+        fi
+        if [ "${{ inputs.if-changed }}" = "true" ]; then
+          args+=(--if-changed)
+        fi
+        if [ "${{ inputs.dry-run }}" = "true" ]; then
+          args+=(--dry-run)
+        fi
+        python3 "${{ github.action_path }}/../../../scripts/publish-runtime.py" "${args[@]}"

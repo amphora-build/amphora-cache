@@ -1,0 +1,64 @@
+name: Publish Amphora Per-Game Fixes
+description: Bundle, Ed25519-sign, and publish a per-game fixes catalog to an amphora-cache Worker (/v1/fixes/v1).
+
+inputs:
+  fixes-dir:
+    description: "Directory containing per-game fixes/*.json files (mutually exclusive with bundle)"
+    required: false
+    default: ""
+  bundle:
+    description: "Path to a pre-built v1.json fixes bundle (mutually exclusive with fixes-dir)"
+    required: false
+    default: ""
+  cache-url:
+    description: "Target amphora-cache Worker base URL"
+    required: false
+    default: "https://cache.amphora.build"
+  key-id:
+    description: "Ed25519 signing key identifier"
+    required: false
+    default: "amphora-cache-2026-12"
+  signing-private-key:
+    description: "PKCS#8 PEM Ed25519 signing private key"
+    required: true
+  merge-token:
+    description: "Bearer token for PUT /internal/fixes/v1 (optional when dry-run=true)"
+    required: false
+    default: ""
+  if-changed:
+    description: "Skip publishing when live /v1/fixes/v1.json already has identical fixes"
+    required: false
+    default: "true"
+  dry-run:
+    description: "Sign and print metadata without uploading"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Sign and publish fixes catalog
+      shell: bash
+      env:
+        AMPHORA_CACHE_URL: ${{ inputs.cache-url }}
+        SIGNING_KEY_ID: ${{ inputs.key-id }}
+        SIGNING_PRIVATE_KEY: ${{ inputs.signing-private-key }}
+        MERGE_TOKEN: ${{ inputs.merge-token }}
+      run: |
+        set -euo pipefail
+        args=()
+        if [ -n "${{ inputs.bundle }}" ]; then
+          args+=(--bundle "${{ inputs.bundle }}")
+        elif [ -n "${{ inputs.fixes-dir }}" ]; then
+          args+=(--fixes-dir "${{ inputs.fixes-dir }}")
+        else
+          echo "ERROR: set either 'fixes-dir' or 'bundle'" >&2
+          exit 1
+        fi
+        if [ "${{ inputs.if-changed }}" = "true" ]; then
+          args+=(--if-changed)
+        fi
+        if [ "${{ inputs.dry-run }}" = "true" ]; then
+          args+=(--dry-run)
+        fi
+        python3 "${{ github.action_path }}/../../../scripts/publish-fixes.py" "${args[@]}"
