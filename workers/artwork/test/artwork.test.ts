@@ -69,7 +69,7 @@ test("lookup by Steam appId fills missing hero/logo from SteamGridDB without tou
       return Response.json({
         success: true,
         data: [
-          { url: "https://cdn2.steamgriddb.com/hero/bad.png", nsfw: true, upvotes: 99 },
+          { url: "https://cdn2.steamgriddb.com/hero/meme.png", humor: true, upvotes: 99 },
           { url: "https://cdn2.steamgriddb.com/hero/good.jpg", nsfw: false, upvotes: 12 },
         ],
       });
@@ -97,7 +97,7 @@ test("lookup by Steam appId fills missing hero/logo from SteamGridDB without tou
   assert.equal(data.logoUrl, "https://cdn2.steamgriddb.com/logo/dsp.png");
 });
 
-test("lookup resolves CJK Galgame via VNDB with strict SFW filter and merges SGDB logo", async () => {
+test("lookup resolves CJK Galgame via VNDB without strict SFW blocking and merges SGDB logo", async () => {
   const mockFetch: FetchLike = async (input) => {
     const u = String(input);
     if (u.includes("storesearch")) return Response.json({ items: [] });
@@ -109,9 +109,9 @@ test("lookup resolves CJK Galgame via VNDB with strict SFW filter and merges SGD
             title: "Steins;Gate",
             alttitle: "シュタインズ・ゲート",
             titles: [{ title: "命运石之门", lang: "zh-Hans" }],
-            image: { url: "https://t.vndb.org/cv/nsfw.jpg", sexual: 1.5, violence: 0 },
+            image: { url: "https://t.vndb.org/cv/cover.jpg", dims: [600, 840], sexual: 1.5, violence: 0 },
             screenshots: [
-              { url: "https://t.vndb.org/sf/nsfw_cg.jpg", dims: [1280, 720], sexual: 1.8, violence: 0 },
+              { url: "https://t.vndb.org/sf/cg.jpg", dims: [1280, 720], sexual: 1.8, violence: 0 },
               { url: "https://t.vndb.org/sf/lab.jpg", dims: [1280, 720], sexual: 0, violence: 0 },
             ],
           },
@@ -144,8 +144,63 @@ test("lookup resolves CJK Galgame via VNDB with strict SFW filter and merges SGD
   const body = (await res.json()) as ArtworkLookupResult;
   assert.equal(body.matched, true);
   assert.equal(body.vndbId, "v2002");
-  assert.equal(body.heroUrl, "https://t.vndb.org/sf/lab.jpg");
+  assert.equal(body.coverUrl, "https://t.vndb.org/cv/cover.jpg");
+  assert.equal(body.heroUrl, "https://t.vndb.org/sf/cg.jpg");
   assert.equal(body.logoUrl, "https://cdn2.steamgriddb.com/logo/sg.png");
+});
+
+test("Latin Steam match skips VNDB completely to preserve VNDB rate limit", async () => {
+  let vndbCalls = 0;
+  const mockFetch: FetchLike = async (input, init) => {
+    const u = String(input);
+    if (u.includes("api.vndb.org")) {
+      vndbCalls++;
+      return Response.json({ results: [] });
+    }
+    if (u.includes("storesearch")) {
+      return Response.json({ items: [{ id: 367520, name: "Hollow Knight" }] });
+    }
+    if (u.includes("/search/autocomplete/")) {
+      return Response.json({ success: true, data: [] });
+    }
+    if (init?.method === "HEAD" && u.includes("/367520/")) {
+      return new Response(null, { status: 200 });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=Hollow%20Knight"),
+    makeEnv(),
+    mockFetch,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as ArtworkLookupResult;
+  assert.equal(body.matched, true);
+  assert.equal(body.steamAppId, 367520);
+  assert.equal(vndbCalls, 0);
+});
+
+test("VNDB 429 degrades gracefully with no-store instead of caching a false miss", async () => {
+  const mockFetch: FetchLike = async (input) => {
+    const u = String(input);
+    if (u.includes("storesearch")) return Response.json({ items: [] });
+    if (u.includes("/search/autocomplete/")) return Response.json({ success: true, data: [] });
+    if (u.includes("api.vndb.org/kana/vn")) {
+      return new Response("Throttled", { status: 429, headers: { "Retry-After": "60" } });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=%E5%91%BD%E8%BF%90%E7%9F%B3%E4%B9%8B%E9%97%A8"),
+    makeEnv(),
+    mockFetch,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+  const body = (await res.json()) as ArtworkLookupResult;
+  assert.equal(body.matched, false);
 });
 
 test("search merges Steam, SteamGridDB, and VNDB deduplicated results", async () => {

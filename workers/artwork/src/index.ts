@@ -9,6 +9,7 @@
  */
 export interface ArtworkEnv {
   STEAMGRIDDB_API_KEY?: string;
+  VNDB_TOKEN?: string;
   ARTWORK_DISABLED?: string;
 }
 
@@ -318,9 +319,7 @@ async function sgdbGet<T>(fetchFn: FetchLike, apiKey: string, endpoint: string):
 
 function pickBestSgdbAsset(items: SgdbAsset[] | null, preferLandscape = false): string | undefined {
   if (!items || items.length === 0) return undefined;
-  const safe = items.filter(
-    (a) => isSafeHttpsUrl(a.url) && a.nsfw !== true && a.humor !== true && a.epilepsy !== true,
-  );
+  const safe = items.filter((a) => isSafeHttpsUrl(a.url) && a.humor !== true && a.epilepsy !== true);
   if (safe.length === 0) return undefined;
   const pool = preferLandscape
     ? (() => {
@@ -344,7 +343,7 @@ async function sgdbFetchAssetsForGame(
   needHero: boolean,
   needLogo: boolean,
 ): Promise<{ coverUrl?: string; heroUrl?: string; logoUrl?: string; capsuleUrl?: string }> {
-  const filter = "nsfw=false&humor=false&epilepsy=false";
+  const filter = "humor=false&epilepsy=false";
   const [wideGrids, tallGrids, heroes, logos] = await Promise.all([
     needCover
       ? sgdbGet<SgdbAsset[]>(
@@ -404,11 +403,8 @@ interface VndbItem {
   screenshots?: VndbImage[];
 }
 
-function isVndbImageSfw(img: VndbImage | null | undefined): img is VndbImage & { url: string } {
-  if (!img || !isSafeHttpsUrl(img.url)) return false;
-  if ((img.sexual ?? 0) > 0.5) return false;
-  if ((img.violence ?? 0) > 1.0) return false;
-  return true;
+function isValidVndbImage(img: VndbImage | null | undefined): img is VndbImage & { url: string } {
+  return Boolean(img && isSafeHttpsUrl(img.url));
 }
 
 function vndbAllTitles(item: VndbItem): string[] {
@@ -423,33 +419,75 @@ function vndbAllTitles(item: VndbItem): string[] {
 }
 
 function vndbExtractAssets(item: VndbItem): { coverUrl?: string; heroUrl?: string } {
-  const cover = isVndbImageSfw(item.image) ? item.image.url : undefined;
-  const sfwShots = (item.screenshots ?? []).filter(isVndbImageSfw);
+  const cover = isValidVndbImage(item.image) ? item.image.url : undefined;
+  const shots = (item.screenshots ?? []).filter(isValidVndbImage);
   const wideShot =
-    sfwShots.find((s) => (s.dims?.[0] ?? 0) > (s.dims?.[1] ?? 0) && (s.dims?.[0] ?? 0) >= 640)?.url ??
-    sfwShots[0]?.url;
+    shots.find((s) => (s.dims?.[0] ?? 0) > (s.dims?.[1] ?? 0) && (s.dims?.[0] ?? 0) >= 640)?.url ??
+    shots[0]?.url;
   return {
-    ...(wideShot || cover ? { coverUrl: wideShot ?? cover } : {}),
+    ...(cover || wideShot ? { coverUrl: cover ?? wideShot } : {}),
     ...(wideShot || cover ? { heroUrl: wideShot ?? cover } : {}),
   };
 }
 
-async function queryVndb(fetchFn: FetchLike, filters: unknown[], results = 6): Promise<VndbItem[]> {
+const VNDB_COOLDOWN_KEY = "https://artwork-cooldown.internal/vndb";
+
+async function isVndbCoolingDown(): Promise<boolean> {
+  if (typeof caches === "undefined" || !("default" in caches)) return false;
+  const hit = await caches.default.match(new Request(VNDB_COOLDOWN_KEY));
+  return Boolean(hit);
+}
+
+async function markVndbCooldown(retryAfterHeader: string | null): Promise<void> {
+  if (typeof caches === "undefined" || !("default" in caches)) return;
+  const parsed = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+  const sec = Number.isFinite(parsed) ? Math.max(30, Math.min(300, Math.ceil(parsed))) : 60;
+  await caches.default.put(
+    new Request(VNDB_COOLDOWN_KEY),
+    new Response("1", { headers: { "Cache-Control": `public, max-age=${sec}` } }),
+  );
+}
+
+interface VndbQueryResult {
+  items: VndbItem[];
+  rateLimited: boolean;
+}
+
+async function queryVndb(
+  fetchFn: FetchLike,
+  filters: unknown[],
+  results = 6,
+  options?: { includeScreenshots?: boolean; token?: string },
+): Promise<VndbQueryResult> {
+  if (await isVndbCoolingDown()) {
+    return { items: [], rateLimited: true };
+  }
+  const fields =
+    options?.includeScreenshots === false
+      ? "id, title, alttitle, image{url, dims}"
+      : "id, title, alttitle, titles{title, lang, main}, image{url, dims}, screenshots{url, dims}";
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (options?.token) headers.Authorization = `Token ${options.token}`;
   const res = await fetchWithTimeout(fetchFn, VNDB_API, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       filters,
-      fields: "id, title, alttitle, titles{title, lang, main}, image{url, dims, sexual, violence}, screenshots{url, dims, sexual, violence}",
+      fields,
       results,
     }),
   });
-  if (!res || !res.ok) return [];
+  if (!res) return { items: [], rateLimited: false };
+  if (res.status === 429) {
+    await markVndbCooldown(res.headers.get("Retry-After"));
+    return { items: [], rateLimited: true };
+  }
+  if (!res.ok) return { items: [], rateLimited: false };
   try {
     const data = (await res.json()) as { results?: VndbItem[] };
-    return Array.isArray(data.results) ? data.results : [];
+    return { items: Array.isArray(data.results) ? data.results : [], rateLimited: false };
   } catch {
-    return [];
+    return { items: [], rateLimited: false };
   }
 }
 
@@ -557,10 +595,16 @@ async function resolveByVndbId(
   fetchFn: FetchLike,
   vndbId: string,
   sgdbKey: string | undefined,
-): Promise<ArtworkLookupResult> {
-  const items = await queryVndb(fetchFn, ["id", "=", vndbId], 1);
-  const vn = items[0];
-  if (!vn) return { format: 1, matched: false, cachedAt: new Date().toISOString() };
+  vndbToken: string | undefined,
+): Promise<{ result: ArtworkLookupResult; degraded: boolean }> {
+  const vndbRes = await queryVndb(fetchFn, ["id", "=", vndbId], 1, { token: vndbToken });
+  const vn = vndbRes.items[0];
+  if (!vn) {
+    return {
+      result: { format: 1, matched: false, cachedAt: new Date().toISOString() },
+      degraded: vndbRes.rateLimited,
+    };
+  }
   const vnAssets = vndbExtractAssets(vn);
   let coverUrl = vnAssets.coverUrl;
   let heroUrl = vnAssets.heroUrl;
@@ -595,34 +639,53 @@ async function resolveByVndbId(
   const usedVndb = Boolean(vnAssets.coverUrl || vnAssets.heroUrl);
   const source: ArtworkSource = usedVndb && usedSgdb ? "mixed" : usedSgdb ? "steamgriddb" : "vndb";
   return {
-    format: 1,
-    matched,
-    ...(matched ? { source, confidence: "exact" as const } : {}),
-    title: vn.title,
-    vndbId: vn.id,
-    ...(sgdbId ? { sgdbId } : {}),
-    ...(coverUrl ? { coverUrl } : {}),
-    ...(heroUrl ? { heroUrl } : {}),
-    ...(logoUrl ? { logoUrl } : {}),
-    cachedAt: new Date().toISOString(),
+    result: {
+      format: 1,
+      matched,
+      ...(matched ? { source, confidence: "exact" as const } : {}),
+      title: vn.title,
+      vndbId: vn.id,
+      ...(sgdbId ? { sgdbId } : {}),
+      ...(coverUrl ? { coverUrl } : {}),
+      ...(heroUrl ? { heroUrl } : {}),
+      ...(logoUrl ? { logoUrl } : {}),
+      cachedAt: new Date().toISOString(),
+    },
+    degraded: false,
   };
+}
+
+function scoreVndbCandidates(cleaned: string, items: VndbItem[]) {
+  return items
+    .map((item) => ({
+      item,
+      score: Math.max(...vndbAllTitles(item).map((t) => titleMatchScore(cleaned, t))),
+    }))
+    .sort((a, b) => b.score - a.score)[0];
 }
 
 async function resolveByTitle(
   fetchFn: FetchLike,
   rawTitle: string,
   sgdbKey: string | undefined,
-): Promise<ArtworkLookupResult> {
+  vndbToken: string | undefined,
+): Promise<{ result: ArtworkLookupResult; degraded: boolean }> {
   const cleaned = cleanGameTitle(rawTitle);
-  if (!cleaned) return { format: 1, matched: false, cachedAt: new Date().toISOString() };
+  if (!cleaned) {
+    return { result: { format: 1, matched: false, cachedAt: new Date().toISOString() }, degraded: false };
+  }
 
   const hasCjk = CJK_RE.test(cleaned);
-  const [steamItems, sgdbItems, vndbItems] = await Promise.all([
+  // Only query VNDB eagerly on CJK titles; Latin titles hit Steam + SGDB first and
+  // only fall back to VNDB if both miss, preserving VNDB's 200 req/5min & 1s/min SQL quota.
+  const [steamItems, sgdbItems, eagerVndb] = await Promise.all([
     searchSteamStore(fetchFn, cleaned),
     sgdbKey
       ? sgdbGet<SgdbGame[]>(fetchFn, sgdbKey, `/search/autocomplete/${encodeURIComponent(cleaned)}`)
       : Promise.resolve(null),
-    queryVndb(fetchFn, ["search", "=", cleaned], 5),
+    hasCjk
+      ? queryVndb(fetchFn, ["search", "=", cleaned], 5, { token: vndbToken })
+      : Promise.resolve<VndbQueryResult | null>(null),
   ]);
 
   const bestSteam = steamItems
@@ -633,25 +696,26 @@ async function resolveByTitle(
     .map((item) => ({ item, score: titleMatchScore(cleaned, item.name) }))
     .sort((a, b) => b.score - a.score)[0];
 
-  const bestVndb = vndbItems
-    .map((item) => ({
-      item,
-      score: Math.max(...vndbAllTitles(item).map((t) => titleMatchScore(cleaned, t))),
-    }))
-    .sort((a, b) => b.score - a.score)[0];
+  let vndbRes = eagerVndb;
+  let bestVndb = vndbRes ? scoreVndbCandidates(cleaned, vndbRes.items) : undefined;
 
   if (bestSteam && bestSteam.score >= 0.78 && (!hasCjk || !bestVndb || bestSteam.score >= bestVndb.score)) {
     const res = await resolveBySteamAppId(fetchFn, bestSteam.item.id, sgdbKey, bestSteam.item.name);
     if (res.matched) {
-      return { ...res, confidence: bestSteam.score >= 0.96 ? "exact" : "high" };
+      return { result: { ...res, confidence: bestSteam.score >= 0.96 ? "exact" : "high" }, degraded: false };
     }
   }
 
   if (bestSgdb && bestSgdb.score >= 0.78 && sgdbKey && (!hasCjk || !bestVndb || bestSgdb.score >= bestVndb.score)) {
     const res = await resolveBySgdbId(fetchFn, bestSgdb.item.id, sgdbKey);
     if (res.matched) {
-      return { ...res, confidence: bestSgdb.score >= 0.96 ? "exact" : "high" };
+      return { result: { ...res, confidence: bestSgdb.score >= 0.96 ? "exact" : "high" }, degraded: false };
     }
+  }
+
+  if (!vndbRes) {
+    vndbRes = await queryVndb(fetchFn, ["search", "=", cleaned], 5, { token: vndbToken });
+    bestVndb = scoreVndbCandidates(cleaned, vndbRes.items);
   }
 
   if (bestVndb && bestVndb.score >= 0.75) {
@@ -693,22 +757,28 @@ async function resolveByTitle(
     const matched = Boolean(coverUrl || heroUrl || logoUrl);
     if (matched) {
       return {
-        format: 1,
-        matched: true,
-        source: usedSgdb && (vnAssets.coverUrl || vnAssets.heroUrl) ? "mixed" : usedSgdb ? "steamgriddb" : "vndb",
-        confidence: bestVndb.score >= 0.96 ? "exact" : "high",
-        title: vn.title,
-        vndbId: vn.id,
-        ...(sgdbId ? { sgdbId } : {}),
-        ...(coverUrl ? { coverUrl } : {}),
-        ...(heroUrl ? { heroUrl } : {}),
-        ...(logoUrl ? { logoUrl } : {}),
-        cachedAt: new Date().toISOString(),
+        result: {
+          format: 1,
+          matched: true,
+          source: usedSgdb && (vnAssets.coverUrl || vnAssets.heroUrl) ? "mixed" : usedSgdb ? "steamgriddb" : "vndb",
+          confidence: bestVndb.score >= 0.96 ? "exact" : "high",
+          title: vn.title,
+          vndbId: vn.id,
+          ...(sgdbId ? { sgdbId } : {}),
+          ...(coverUrl ? { coverUrl } : {}),
+          ...(heroUrl ? { heroUrl } : {}),
+          ...(logoUrl ? { logoUrl } : {}),
+          cachedAt: new Date().toISOString(),
+        },
+        degraded: false,
       };
     }
   }
 
-  return { format: 1, matched: false, cachedAt: new Date().toISOString() };
+  return {
+    result: { format: 1, matched: false, cachedAt: new Date().toISOString() },
+    degraded: vndbRes.rateLimited,
+  };
 }
 
 function jsonRes(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -740,6 +810,7 @@ export async function handleArtworkWorkerRequest(
       version: 1,
       disabled: isDisabled(env),
       sgdbConfigured: Boolean(env.STEAMGRIDDB_API_KEY?.trim()),
+      vndbTokenConfigured: Boolean(env.VNDB_TOKEN?.trim()),
       endpoints: {
         lookup: "/v1/artwork/lookup?appId=&sgdbId=&vndbId=&title=",
         search: "/v1/artwork/search?q=&limit=",
@@ -757,6 +828,7 @@ export async function handleArtworkWorkerRequest(
 
   const customSgdbKey = request.headers.get("X-SteamGridDB-Key")?.trim() || undefined;
   const sgdbKey = customSgdbKey ?? (env.STEAMGRIDDB_API_KEY?.trim() || undefined);
+  const vndbToken = env.VNDB_TOKEN?.trim() || undefined;
   const useSharedCache = !customSgdbKey;
 
   if (url.pathname === "/v1/artwork/lookup") {
@@ -805,15 +877,17 @@ export async function handleArtworkWorkerRequest(
       return jsonRes({ error: "rate limit exceeded" }, 429, { "Cache-Control": "no-store" });
     }
 
-    const result = appId
-      ? await resolveBySteamAppId(fetchFn, appId, sgdbKey, titleRaw || undefined)
+    const resolved = appId
+      ? { result: await resolveBySteamAppId(fetchFn, appId, sgdbKey, titleRaw || undefined), degraded: false }
       : sgdbId
-        ? await resolveBySgdbId(fetchFn, sgdbId, sgdbKey)
+        ? { result: await resolveBySgdbId(fetchFn, sgdbId, sgdbKey), degraded: false }
         : vndbId
-          ? await resolveByVndbId(fetchFn, vndbId, sgdbKey)
-          : await resolveByTitle(fetchFn, titleRaw, sgdbKey);
+          ? await resolveByVndbId(fetchFn, vndbId, sgdbKey, vndbToken)
+          : await resolveByTitle(fetchFn, titleRaw, sgdbKey, vndbToken);
 
-    const cacheControl = useSharedCache
+    const { result, degraded } = resolved;
+    const shouldCache = useSharedCache && !degraded;
+    const cacheControl = shouldCache
       ? result.matched
         ? "public, max-age=86400, s-maxage=604800"
         : "public, max-age=3600, s-maxage=86400"
@@ -823,7 +897,7 @@ export async function handleArtworkWorkerRequest(
       "Cache-Control": cacheControl,
       "X-Artwork-Cache": "miss",
     });
-    if (edgeCache && edgeReq) await edgeCache.put(edgeReq, res.clone());
+    if (shouldCache && edgeCache && edgeReq) await edgeCache.put(edgeReq, res.clone());
     return res;
   }
 
@@ -834,9 +908,10 @@ export async function handleArtworkWorkerRequest(
       return jsonRes({ error: "q must be 2..120 characters" }, 400);
     }
     const limit = Math.max(1, Math.min(12, Number(url.searchParams.get("limit")) || 8));
+    const forceVndb = url.searchParams.get("source")?.trim().toLowerCase() === "vndb";
 
     const edgeCache = useSharedCache && typeof caches !== "undefined" && "default" in caches ? caches.default : null;
-    const keyHash = await sha256Short(`${normalizeForCompare(cleaned)}:${limit}`);
+    const keyHash = await sha256Short(`${normalizeForCompare(cleaned)}:${limit}:${forceVndb ? "vndb" : "all"}`);
     const edgeReq = edgeCache ? new Request(`${url.origin}/v1/artwork/search?k=${keyHash}`) : null;
     if (edgeCache && edgeReq) {
       const hit = await edgeCache.match(edgeReq);
@@ -848,12 +923,15 @@ export async function handleArtworkWorkerRequest(
       return jsonRes({ error: "rate limit exceeded" }, 429, { "Cache-Control": "no-store" });
     }
 
-    const [steamItems, sgdbItems, vndbItems] = await Promise.all([
-      searchSteamStore(fetchFn, cleaned),
-      sgdbKey
+    const hasCjk = CJK_RE.test(cleaned);
+    const [steamItems, sgdbItems, eagerVndb] = await Promise.all([
+      forceVndb ? Promise.resolve<SteamSearchItem[]>([]) : searchSteamStore(fetchFn, cleaned),
+      !forceVndb && sgdbKey
         ? sgdbGet<SgdbGame[]>(fetchFn, sgdbKey, `/search/autocomplete/${encodeURIComponent(cleaned)}`)
         : Promise.resolve(null),
-      queryVndb(fetchFn, ["search", "=", cleaned], 5),
+      hasCjk || forceVndb
+        ? queryVndb(fetchFn, ["search", "=", cleaned], 5, { includeScreenshots: false, token: vndbToken })
+        : Promise.resolve<VndbQueryResult | null>(null),
     ]);
 
     const seenTitles = new Set<string>();
@@ -882,7 +960,7 @@ export async function handleArtworkWorkerRequest(
           const grids = await sgdbGet<SgdbAsset[]>(
             fetchFn,
             sgdbKey,
-            `/grids/game/${g.id}?dimensions=920x430,460x215&mimes=image/jpeg,image/png,image/webp&nsfw=false&humor=false&epilepsy=false`,
+            `/grids/game/${g.id}?dimensions=920x430,460x215&mimes=image/jpeg,image/png,image/webp&humor=false&epilepsy=false`,
           );
           const cover = pickBestSgdbAsset(grids, true);
           return { g, cover };
@@ -903,7 +981,13 @@ export async function handleArtworkWorkerRequest(
       }
     }
 
-    for (const vn of vndbItems) {
+    const vndbRes =
+      eagerVndb ??
+      (candidates.length < 3
+        ? await queryVndb(fetchFn, ["search", "=", cleaned], 5, { includeScreenshots: false, token: vndbToken })
+        : { items: [], rateLimited: false });
+
+    for (const vn of vndbRes.items) {
       const norm = normalizeForCompare(vn.title);
       if (seenTitles.has(norm)) continue;
       const assets = vndbExtractAssets(vn);
@@ -916,7 +1000,6 @@ export async function handleArtworkWorkerRequest(
         subtitle: vn.alttitle ? `VNDB · ${vn.alttitle}` : `VNDB · ${vn.id}`,
         vndbId: vn.id,
         coverUrl: assets.coverUrl,
-        heroUrl: assets.heroUrl,
       });
     }
 
@@ -926,10 +1009,11 @@ export async function handleArtworkWorkerRequest(
       query: cleaned,
       results: candidates.slice(0, limit),
     };
+    const shouldCache = useSharedCache && !(vndbRes.rateLimited && candidates.length === 0);
     const res = jsonRes(payload, 200, {
-      "Cache-Control": useSharedCache ? "public, max-age=3600, s-maxage=86400" : "private, no-store",
+      "Cache-Control": shouldCache ? "public, max-age=3600, s-maxage=86400" : "private, no-store",
     });
-    if (edgeCache && edgeReq) await edgeCache.put(edgeReq, res.clone());
+    if (shouldCache && edgeCache && edgeReq) await edgeCache.put(edgeReq, res.clone());
     return res;
   }
 
