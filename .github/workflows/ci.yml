@@ -55,3 +55,9 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           VNDB_TOKEN: ${{ secrets.VNDB_TOKEN }}
         run: printf '%s' "$VNDB_TOKEN" | npx wrangler secret put VNDB_TOKEN --config workers/artwork/wrangler.toml
+      - name: Sync Bangumi Token Secret to amphora-artwork only
+        if: env.CLOUDFLARE_API_TOKEN != '' && env.BANGUMI_TOKEN != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BANGUMI_TOKEN: ${{ secrets.BANGUMI_TOKEN }}
+        run: printf '%s' "$BANGUMI_TOKEN" | npx wrangler secret put BANGUMI_TOKEN --config workers/artwork/wrangler.toml

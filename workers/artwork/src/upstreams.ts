@@ -405,14 +405,23 @@ export function bangumiAllTitles(item: BangumiSubject): string[] {
   return out;
 }
 
-export async function queryBangumiGames(fetchFn: FetchLike, keyword: string, limit = 5): Promise<BangumiQueryResult> {
+export async function queryBangumiGames(
+  fetchFn: FetchLike,
+  keyword: string,
+  limit = 5,
+  token?: string,
+): Promise<BangumiQueryResult> {
   if (await isUpstreamCoolingDown(BANGUMI_COOLDOWN_KEY)) {
     return { items: [], rateLimited: true };
   }
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const filter: Record<string, unknown> = { type: [4] };
+  if (token) filter.nsfw = null;
   const res = await fetchWithTimeout(fetchFn, `${BANGUMI_API}/search/subjects?limit=${limit}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ keyword, filter: { type: [4] } }),
+    headers,
+    body: JSON.stringify({ keyword, filter }),
   });
   if (!res) return { items: [], rateLimited: false };
   if (res.status === 429) {
@@ -428,9 +437,17 @@ export async function queryBangumiGames(fetchFn: FetchLike, keyword: string, lim
   }
 }
 
-export async function fetchBangumiSubjectById(fetchFn: FetchLike, id: number): Promise<BangumiSubject | null> {
+export async function fetchBangumiSubjectById(
+  fetchFn: FetchLike,
+  id: number,
+  token?: string,
+): Promise<BangumiSubject | null> {
   if (await isUpstreamCoolingDown(BANGUMI_COOLDOWN_KEY)) return null;
-  const res = await fetchWithTimeout(fetchFn, `${BANGUMI_API}/subjects/${id}`);
+  const res = await fetchWithTimeout(
+    fetchFn,
+    `${BANGUMI_API}/subjects/${id}`,
+    token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
+  );
   if (!res) return null;
   if (res.status === 429) {
     await markUpstreamCooldown(BANGUMI_COOLDOWN_KEY, res.headers.get("Retry-After"));

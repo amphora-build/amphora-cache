@@ -154,8 +154,9 @@ export async function resolveByBangumiId(
   fetchFn: FetchLike,
   bangumiId: number,
   sgdbKey: string | undefined,
+  bangumiToken?: string,
 ): Promise<ArtworkLookupResult> {
-  const bgm = await fetchBangumiSubjectById(fetchFn, bangumiId);
+  const bgm = await fetchBangumiSubjectById(fetchFn, bangumiId, bangumiToken);
   if (!bgm) return { format: 1, matched: false, cachedAt: new Date().toISOString() };
   const cover = bangumiCoverUrl(bgm);
   const enriched = await enrichFromSgdbByTitles(fetchFn, sgdbKey, bangumiAllTitles(bgm), { coverUrl: cover });
@@ -199,6 +200,7 @@ export async function resolveByTitle(
   rawTitle: string,
   sgdbKey: string | undefined,
   vndbToken: string | undefined,
+  bangumiToken?: string,
 ): Promise<ResolveOutcome> {
   const cleaned = cleanGameTitle(rawTitle);
   if (!cleaned) {
@@ -282,7 +284,7 @@ export async function resolveByTitle(
   // and non-VN Japanese RPG/doujin games that VNDB rejects), then chains into SteamGridDB.
   let bgmRateLimited = false;
   if (hasCjk) {
-    const bgmRes = await queryBangumiGames(fetchFn, cleaned, 5);
+    const bgmRes = await queryBangumiGames(fetchFn, cleaned, 5, bangumiToken);
     bgmRateLimited = bgmRes.rateLimited;
     const bestBgm = scoreBangumiCandidates(cleaned, bgmRes.items);
     if (bestBgm && bestBgm.score >= 0.75) {
@@ -324,6 +326,7 @@ export async function searchArtwork(
   sourceFilter: string,
   sgdbKey: string | undefined,
   vndbToken: string | undefined,
+  bangumiToken?: string,
 ): Promise<{ payload: ArtworkSearchResponse; degradedEmpty: boolean }> {
   const forceVndb = sourceFilter === "vndb";
   const forceBangumi = sourceFilter === "bangumi";
@@ -418,7 +421,7 @@ export async function searchArtwork(
 
   let bgmRateLimited = false;
   if (forceBangumi || (hasCjk && scoredCandidates.length < 3)) {
-    const bgmRes = await queryBangumiGames(fetchFn, cleaned, 5);
+    const bgmRes = await queryBangumiGames(fetchFn, cleaned, 5, bangumiToken);
     bgmRateLimited = bgmRes.rateLimited;
     for (const bgm of bgmRes.items) {
       const displayTitle = bgm.name_cn?.trim() || bgm.name;

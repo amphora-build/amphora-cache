@@ -90,6 +90,7 @@ export async function handleArtworkWorkerRequest(
       disabled: isDisabled(env),
       sgdbConfigured: Boolean(env.STEAMGRIDDB_API_KEY?.trim()),
       vndbTokenConfigured: Boolean(env.VNDB_TOKEN?.trim()),
+      bangumiTokenConfigured: Boolean(env.BANGUMI_TOKEN?.trim()),
       endpoints: {
         lookup: "/v1/artwork/lookup?appId=&sgdbId=&vndbId=&bgmId=&title=",
         search: "/v1/artwork/search?q=&limit=",
@@ -108,6 +109,7 @@ export async function handleArtworkWorkerRequest(
   const customSgdbKey = request.headers.get("X-SteamGridDB-Key")?.trim() || undefined;
   const sgdbKey = customSgdbKey ?? (env.STEAMGRIDDB_API_KEY?.trim() || undefined);
   const vndbToken = env.VNDB_TOKEN?.trim() || undefined;
+  const bangumiToken = env.BANGUMI_TOKEN?.trim() || undefined;
   const useSharedCache = !customSgdbKey;
   const edgeCache = useSharedCache && typeof caches !== "undefined" && "default" in caches ? caches.default : null;
   const bypass = (request.headers.get("Cache-Control") ?? "").includes("no-cache");
@@ -164,8 +166,8 @@ export async function handleArtworkWorkerRequest(
         : vndbId
           ? await resolveByVndbId(fetchFn, vndbId, sgdbKey, vndbToken)
           : bgmId
-            ? { result: await resolveByBangumiId(fetchFn, bgmId, sgdbKey), degraded: false }
-            : await resolveByTitle(fetchFn, titleRaw, sgdbKey, vndbToken);
+            ? { result: await resolveByBangumiId(fetchFn, bgmId, sgdbKey, bangumiToken), degraded: false }
+            : await resolveByTitle(fetchFn, titleRaw, sgdbKey, vndbToken, bangumiToken);
 
     const shouldCache = useSharedCache && !resolved.degraded;
     const cacheControl = shouldCache
@@ -201,7 +203,15 @@ export async function handleArtworkWorkerRequest(
       return jsonRes({ error: "rate limit exceeded" }, 429, { "Cache-Control": "no-store" });
     }
 
-    const { payload, degradedEmpty } = await searchArtwork(fetchFn, cleaned, limit, sourceFilter, sgdbKey, vndbToken);
+    const { payload, degradedEmpty } = await searchArtwork(
+      fetchFn,
+      cleaned,
+      limit,
+      sourceFilter,
+      sgdbKey,
+      vndbToken,
+      bangumiToken,
+    );
     const shouldCache = useSharedCache && !degradedEmpty;
     const res = jsonRes(payload, 200, {
       "Cache-Control": shouldCache ? "public, max-age=3600, s-maxage=86400" : "private, no-store",

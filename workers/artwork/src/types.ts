@@ -1,6 +1,7 @@
 export interface ArtworkEnv {
   STEAMGRIDDB_API_KEY?: string;
   VNDB_TOKEN?: string;
+  BANGUMI_TOKEN?: string;
   ARTWORK_DISABLED?: string;
 }
 
