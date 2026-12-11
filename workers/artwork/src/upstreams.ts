@@ -106,7 +106,9 @@ export function steamLocaleForQuery(query: string): { l: string; cc: string } {
 
 export async function searchSteamStore(fetchFn: FetchLike, query: string): Promise<SteamSearchItem[]> {
   const { l, cc } = steamLocaleForQuery(query);
-  const url = `${STEAM_SEARCH_API}?term=${encodeURIComponent(query)}&l=${l}&cc=${cc}`;
+  // Steam storesearch inconsistently returns 0 items on CJK fullwidth punctuation (e.g. "黑神话：悟空").
+  const searchTerm = query.replace(/[：；，。！？、·・—–~～／｜＊]+/g, " ").replace(/\s+/g, " ").trim() || query;
+  const url = `${STEAM_SEARCH_API}?term=${encodeURIComponent(searchTerm)}&l=${l}&cc=${cc}`;
   const res = await fetchWithTimeout(fetchFn, url);
   if (!res || !res.ok) return [];
   try {

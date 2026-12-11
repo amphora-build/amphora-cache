@@ -396,6 +396,14 @@ test("Steam storesearch routes CJK/Japanese/English locales and matches Chinese 
     mockFetch,
   );
   assert.ok(seenUrls.some((u) => u.includes("l=japanese&cc=JP")));
+
+  // Fullwidth CJK punctuation (e.g. "黑神话：悟空") is normalized to spaces for Steam storesearch
+  await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/search?q=%E9%BB%91%E7%A5%9E%E8%AF%9D%EF%BC%9A%E6%82%9F%E7%A9%BA"),
+    makeEnv(),
+    mockFetch,
+  );
+  assert.ok(seenUrls.some((u) => u.includes(`term=${encodeURIComponent("黑神话 悟空")}&l=schinese&cc=US`)));
 });
 
 test("Bangumi 401 expired token retries anonymously without breaking lookups", async () => {
