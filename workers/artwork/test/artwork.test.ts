@@ -27,9 +27,13 @@ test("health reports isolated amphora-artwork worker", async () => {
   assert.equal(body.sgdbConfigured, true);
 });
 
-test("cleanGameTitle & isLikelyNonGame filter test binaries and clean suffixes", () => {
+test("cleanGameTitle & isLikelyNonGame filter test binaries and clean CJK/scene suffixes", () => {
   assert.equal(cleanGameTitle("AIO-Graphics-Test-64bit.exe"), "AIO-Graphics-Test");
   assert.equal(cleanGameTitle("Hollow_Knight [GOG] (v1.5.78)"), "Hollow Knight");
+  assert.equal(cleanGameTitle("【默示汉化组】千恋万花 v1.2 硬盘版"), "千恋万花");
+  assert.equal(cleanGameTitle("[240726][Yuzusoft] Tenshi Souzou RE-BOOT! [CHS]"), "Tenshi Souzou RE-BOOT!");
+  assert.equal(cleanGameTitle("Hollow.Knight.v1.5.78-RUNE"), "Hollow Knight");
+  assert.equal(cleanGameTitle("S.T.A.L.K.E.R."), "S.T.A.L.K.E.R.");
   assert.equal(isLikelyNonGame("hello64"), true);
   assert.equal(isLikelyNonGame("AIO-Graphics-Test-64bit.exe"), true);
   assert.equal(isLikelyNonGame("audiotest32"), true);
@@ -241,6 +245,106 @@ test("search merges Steam, SteamGridDB, and VNDB deduplicated results", async ()
   assert.equal(body.results[0].source, "steam");
   assert.equal(body.results[1].source, "steamgriddb");
   assert.equal(body.results[1].coverUrl, "https://cdn2.steamgriddb.com/grid/silksong.png");
+});
+
+test("VNDB searchrank + aliases match CJK nicknames and chain English title to SteamGridDB", async () => {
+  let sawSearchRank = false;
+  let sawAliasesField = false;
+  const mockFetch: FetchLike = async (input, init) => {
+    const u = String(input);
+    if (u.includes("storesearch")) return Response.json({ items: [] });
+    if (u.includes("api.vndb.org/kana/vn")) {
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as { sort?: string; fields?: string };
+      sawSearchRank = reqBody.sort === "searchrank";
+      sawAliasesField = Boolean(reqBody.fields?.includes("aliases"));
+      return Response.json({
+        results: [
+          {
+            id: "v16044",
+            title: "Sanoba Witch",
+            alttitle: "サノバウィッチ",
+            aliases: ["魔女的夜宴"],
+            titles: [{ title: "Sabbat of the Witch", lang: "en" }],
+            image: { url: "https://t.vndb.org/cv/sanoba.jpg", dims: [600, 840] },
+          },
+        ],
+      });
+    }
+    if (u.includes("/search/autocomplete/Sanoba%20Witch")) {
+      return Response.json({ success: true, data: [] });
+    }
+    if (u.includes("/search/autocomplete/Sabbat%20of%20the%20Witch")) {
+      return Response.json({ success: true, data: [{ id: 8888, name: "Sabbat of the Witch" }] });
+    }
+    if (u.includes("/search/autocomplete/")) {
+      return Response.json({ success: true, data: [] });
+    }
+    if (u.includes("/heroes/game/8888")) {
+      return Response.json({
+        success: true,
+        data: [{ url: "https://cdn2.steamgriddb.com/hero/sabbat.jpg", upvotes: 10 }],
+      });
+    }
+    if (u.includes("/logos/game/8888")) {
+      return Response.json({
+        success: true,
+        data: [{ url: "https://cdn2.steamgriddb.com/logo/sabbat.png", upvotes: 10 }],
+      });
+    }
+    if (u.includes("/grids/game/8888")) {
+      return Response.json({ success: true, data: [] });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=%E3%80%90%E6%9F%9A%E5%AD%90%E7%A4%BE%E3%80%91%E9%AD%94%E5%A5%B3%E7%9A%84%E5%A4%9C%E5%AE%B4%20%E7%A1%AC%E7%9B%98%E7%89%88"),
+    makeEnv(),
+    mockFetch,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(sawSearchRank, true);
+  assert.equal(sawAliasesField, true);
+  const body = (await res.json()) as ArtworkLookupResult;
+  assert.equal(body.matched, true);
+  assert.equal(body.vndbId, "v16044");
+  assert.equal(body.sgdbId, 8888);
+  assert.equal(body.heroUrl, "https://cdn2.steamgriddb.com/hero/sabbat.jpg");
+  assert.equal(body.logoUrl, "https://cdn2.steamgriddb.com/logo/sabbat.png");
+});
+
+test("Bangumi CJK fallback catches non-VN games missed by Steam/SGDB/VNDB", async () => {
+  const mockFetch: FetchLike = async (input) => {
+    const u = String(input);
+    if (u.includes("storesearch")) return Response.json({ items: [] });
+    if (u.includes("/search/autocomplete/")) return Response.json({ success: true, data: [] });
+    if (u.includes("api.vndb.org")) return Response.json({ results: [] });
+    if (u.includes("api.bgm.tv/v0/search/subjects")) {
+      return Response.json({
+        data: [
+          {
+            id: 226254,
+            name: "ランス10",
+            name_cn: "兰斯10",
+            images: { large: "https://lain.bgm.tv/pic/cover/l/rance10.jpg" },
+          },
+        ],
+      });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=%E5%85%B0%E6%96%AF10"),
+    makeEnv(),
+    mockFetch,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as ArtworkLookupResult;
+  assert.equal(body.matched, true);
+  assert.equal(body.source, "bangumi");
+  assert.equal(body.bangumiId, 226254);
+  assert.equal(body.coverUrl, "https://lain.bgm.tv/pic/cover/l/rance10.jpg");
 });
 
 test("ARTWORK_DISABLED kill switch returns 503 independently", async () => {
