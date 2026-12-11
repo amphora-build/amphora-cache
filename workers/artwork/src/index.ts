@@ -1,5 +1,13 @@
+/**
+ * Isolated thin Worker (`artwork.amphora.build`) for game artwork lookup & search.
+ *
+ * Security & blast-radius isolation:
+ * - ZERO R2 bucket bindings, ZERO MERGE_TOKEN, ZERO access to signed engine channels.
+ * - Only holds optional `STEAMGRIDDB_API_KEY` secret and an independent `ARTWORK_DISABLED` switch.
+ * - Never stores image bytes; caches only tiny JSON metadata via Cloudflare Edge Cache API
+ *   and returns direct HTTPS URLs to upstream CDNs (Steam, SteamGridDB, VNDB).
+ */
 export interface ArtworkEnv {
-  CACHE_BUCKET: R2Bucket;
   STEAMGRIDDB_API_KEY?: string;
   ARTWORK_DISABLED?: string;
 }
@@ -47,10 +55,8 @@ const STEAM_CDN = "https://shared.fastly.steamstatic.com/store_item_assets/steam
 const STEAM_SEARCH_API = "https://store.steampowered.com/api/storesearch/";
 const SGDB_API = "https://www.steamgriddb.com/api/v2";
 const VNDB_API = "https://api.vndb.org/kana/vn";
-const WORKER_UA = "Amphora-Artwork-Cache/1.0 (+https://github.com/amphora-build/amphora-cache)";
+const WORKER_UA = "Amphora-Artwork/1.0 (+https://github.com/amphora-build/amphora-cache)";
 
-const HIT_TTL_MS = 30 * 24 * 3_600_000; // 30 days
-const MISS_TTL_MS = 24 * 3_600_000; // 24 hours
 const UPSTREAM_TIMEOUT_MS = 4500;
 const ARTWORK_RATE_LIMIT_PER_HOUR = 120;
 
@@ -282,8 +288,6 @@ async function searchSteamStore(fetchFn: FetchLike, query: string): Promise<Stea
 interface SgdbGame {
   id: number;
   name: string;
-  types?: string[];
-  verified?: boolean;
 }
 
 interface SgdbAsset {
@@ -470,31 +474,6 @@ async function sha256Short(text: string): Promise<string> {
     .join("");
 }
 
-async function readR2JsonCache(
-  env: ArtworkEnv,
-  key: string,
-): Promise<{ data: ArtworkLookupResult; fresh: boolean } | null> {
-  const obj = await env.CACHE_BUCKET.get(key);
-  if (!obj) return null;
-  try {
-    const data = (await obj.json()) as ArtworkLookupResult;
-    if (data.format !== 1) return null;
-    const cachedAtMs = data.cachedAt ? Date.parse(data.cachedAt) : 0;
-    const ttl = data.matched ? HIT_TTL_MS : MISS_TTL_MS;
-    const fresh = cachedAtMs > 0 && Date.now() - cachedAtMs < ttl;
-    return { data, fresh };
-  } catch {
-    return null;
-  }
-}
-
-async function writeR2JsonCache(env: ArtworkEnv, key: string, data: ArtworkLookupResult): Promise<void> {
-  await env.CACHE_BUCKET.put(key, JSON.stringify(data), {
-    httpMetadata: { contentType: "application/json; charset=utf-8" },
-    customMetadata: { matched: String(data.matched), source: data.source ?? "none" },
-  });
-}
-
 async function resolveBySteamAppId(
   fetchFn: FetchLike,
   appId: number,
@@ -661,7 +640,6 @@ async function resolveByTitle(
     }))
     .sort((a, b) => b.score - a.score)[0];
 
-  // Prefer exact/high Steam match when >= 0.78 (and beats VNDB for non-CJK or ties)
   if (bestSteam && bestSteam.score >= 0.78 && (!hasCjk || !bestVndb || bestSteam.score >= bestVndb.score)) {
     const res = await resolveBySteamAppId(fetchFn, bestSteam.item.id, sgdbKey, bestSteam.item.name);
     if (res.matched) {
@@ -669,7 +647,6 @@ async function resolveByTitle(
     }
   }
 
-  // Prefer SteamGridDB when strong match (>= 0.78)
   if (bestSgdb && bestSgdb.score >= 0.78 && sgdbKey && (!hasCjk || !bestVndb || bestSgdb.score >= bestVndb.score)) {
     const res = await resolveBySgdbId(fetchFn, bestSgdb.item.id, sgdbKey);
     if (res.matched) {
@@ -677,7 +654,6 @@ async function resolveByTitle(
     }
   }
 
-  // VNDB match (essential for Galgames / Japanese / Chinese visual novels)
   if (bestVndb && bestVndb.score >= 0.75) {
     const vn = bestVndb.item;
     const vnAssets = vndbExtractAssets(vn);
@@ -746,15 +722,36 @@ function jsonRes(data: unknown, status = 200, extraHeaders?: Record<string, stri
   });
 }
 
-export async function handleArtworkRequest(
+function isDisabled(env: ArtworkEnv): boolean {
+  const v = env.ARTWORK_DISABLED?.trim().toLowerCase();
+  return v === "true" || v === "1";
+}
+
+export async function handleArtworkWorkerRequest(
   request: Request,
   env: ArtworkEnv,
   fetchFn: FetchLike = fetch,
-): Promise<Response | null> {
+): Promise<Response> {
   const url = new URL(request.url);
-  if (request.method !== "GET" || !url.pathname.startsWith("/v1/artwork/")) return null;
+  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
+    return jsonRes({
+      ok: true,
+      service: "amphora-artwork",
+      version: 1,
+      disabled: isDisabled(env),
+      sgdbConfigured: Boolean(env.STEAMGRIDDB_API_KEY?.trim()),
+      endpoints: {
+        lookup: "/v1/artwork/lookup?appId=&sgdbId=&vndbId=&title=",
+        search: "/v1/artwork/search?q=&limit=",
+      },
+    });
+  }
 
-  if (env.ARTWORK_DISABLED?.trim().toLowerCase() === "true" || env.ARTWORK_DISABLED?.trim() === "1") {
+  if (request.method !== "GET" || !url.pathname.startsWith("/v1/artwork/")) {
+    return jsonRes({ error: "not found" }, 404);
+  }
+
+  if (isDisabled(env)) {
     return jsonRes({ error: "artwork lookup disabled" }, 503, { "Cache-Control": "no-store" });
   }
 
@@ -793,7 +790,6 @@ export async function handleArtworkRequest(
         : vndbId
           ? `vndb-${vndbId}`
           : `q-${await sha256Short(normalizedTitle)}`;
-    const r2Key = `artwork/v1/lookup/${cacheKeyId}.json`;
 
     const edgeCache = useSharedCache && typeof caches !== "undefined" && "default" in caches ? caches.default : null;
     const edgeReq = edgeCache ? new Request(`${url.origin}/v1/artwork/lookup?k=${cacheKeyId}`) : null;
@@ -802,20 +798,6 @@ export async function handleArtworkRequest(
     if (edgeCache && edgeReq && !bypass) {
       const edgeHit = await edgeCache.match(edgeReq);
       if (edgeHit) return edgeHit;
-    }
-
-    if (useSharedCache && !bypass) {
-      const r2Hit = await readR2JsonCache(env, r2Key);
-      if (r2Hit && r2Hit.fresh) {
-        const res = jsonRes(r2Hit.data, 200, {
-          "Cache-Control": r2Hit.data.matched
-            ? "public, max-age=86400, s-maxage=604800"
-            : "public, max-age=3600, s-maxage=86400",
-          "X-Artwork-Cache": "r2",
-        });
-        if (edgeCache && edgeReq) await edgeCache.put(edgeReq, res.clone());
-        return res;
-      }
     }
 
     const allowed = await checkArtworkRateLimit(request);
@@ -830,10 +812,6 @@ export async function handleArtworkRequest(
         : vndbId
           ? await resolveByVndbId(fetchFn, vndbId, sgdbKey)
           : await resolveByTitle(fetchFn, titleRaw, sgdbKey);
-
-    if (useSharedCache) {
-      await writeR2JsonCache(env, r2Key, result);
-    }
 
     const cacheControl = useSharedCache
       ? result.matched
@@ -957,3 +935,9 @@ export async function handleArtworkRequest(
 
   return jsonRes({ error: "not found" }, 404);
 }
+
+export default {
+  fetch(request: Request, env: ArtworkEnv): Promise<Response> {
+    return handleArtworkWorkerRequest(request, env);
+  },
+};

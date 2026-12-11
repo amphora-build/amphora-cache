@@ -31,14 +31,21 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci
-      - name: Deploy Worker
+      - name: Deploy amphora-cache Worker
         if: env.CLOUDFLARE_API_TOKEN != ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: npx wrangler deploy
-      - name: Sync SteamGridDB Secret
+        run: |
+          npx wrangler deploy
+          npx wrangler secret delete STEAMGRIDDB_API_KEY --force || true
+      - name: Deploy isolated amphora-artwork Worker
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx wrangler deploy --config workers/artwork/wrangler.toml
+      - name: Sync SteamGridDB Secret to amphora-artwork only
         if: env.CLOUDFLARE_API_TOKEN != '' && env.STEAMGRIDDB_API_KEY != ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           STEAMGRIDDB_API_KEY: ${{ secrets.STEAMGRIDDB_API_KEY }}
-        run: printf '%s' "$STEAMGRIDDB_API_KEY" | npx wrangler secret put STEAMGRIDDB_API_KEY
+        run: printf '%s' "$STEAMGRIDDB_API_KEY" | npx wrangler secret put STEAMGRIDDB_API_KEY --config workers/artwork/wrangler.toml

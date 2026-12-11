@@ -1,0 +1,23 @@
+name = "amphora-artwork"
+account_id = "7f88f6e3631fd4d4b6a8ef5e2771a1a9"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+workers_dev = true
+
+routes = [
+  { pattern = "artwork.amphora.build", custom_domain = true }
+]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[vars]
+# Independent kill switch — never coupled to amphora-cache REMOTE_DISABLED.
+ARTWORK_DISABLED = "false"

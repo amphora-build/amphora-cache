@@ -7,7 +7,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test test/worker.test.ts test/artwork.test.ts"
+    "test": "node --experimental-strip-types --test test/worker.test.ts workers/artwork/test/artwork.test.ts"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261201.1",

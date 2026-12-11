@@ -2,42 +2,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   cleanGameTitle,
-  handleArtworkRequest,
+  handleArtworkWorkerRequest,
   isLikelyNonGame,
   titleMatchScore,
   type ArtworkEnv,
   type ArtworkLookupResult,
   type ArtworkSearchResponse,
   type FetchLike,
-} from "../src/artwork.ts";
+} from "../src/index.ts";
 
-class FakeR2 {
-  store = new Map<string, string>();
-  async get(key: string) {
-    const val = this.store.get(key);
-    if (!val) return null;
-    return {
-      async json() {
-        return JSON.parse(val);
-      },
-    };
-  }
-  async put(key: string, val: string) {
-    this.store.set(key, val);
-  }
-}
-
-function makeEnv(extra?: Partial<ArtworkEnv>): { env: ArtworkEnv; r2: FakeR2 } {
-  const r2 = new FakeR2();
+function makeEnv(extra?: Partial<ArtworkEnv>): ArtworkEnv {
   return {
-    r2,
-    env: {
-      CACHE_BUCKET: r2 as unknown as R2Bucket,
-      STEAMGRIDDB_API_KEY: "test-secret-key",
-      ...extra,
-    },
+    STEAMGRIDDB_API_KEY: "test-secret-key",
+    ...extra,
   };
 }
+
+test("health reports isolated amphora-artwork worker", async () => {
+  const res = await handleArtworkWorkerRequest(new Request("https://artwork.amphora.build/health"), makeEnv());
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { ok: boolean; service: string; sgdbConfigured: boolean };
+  assert.equal(body.ok, true);
+  assert.equal(body.service, "amphora-artwork");
+  assert.equal(body.sgdbConfigured, true);
+});
 
 test("cleanGameTitle & isLikelyNonGame filter test binaries and clean suffixes", () => {
   assert.equal(cleanGameTitle("AIO-Graphics-Test-64bit.exe"), "AIO-Graphics-Test");
@@ -52,29 +40,24 @@ test("cleanGameTitle & isLikelyNonGame filter test binaries and clean suffixes",
 });
 
 test("lookup rejects non-game binary with zero upstream calls", async () => {
-  const { env } = makeEnv();
   let calls = 0;
   const mockFetch: FetchLike = async () => {
     calls++;
     return new Response(null, { status: 404 });
   };
-  const res = await handleArtworkRequest(
-    new Request("https://cache.amphora.build/v1/artwork/lookup?title=hello64&exe=hello64.exe"),
-    env,
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=hello64&exe=hello64.exe"),
+    makeEnv(),
     mockFetch,
   );
-  assert.ok(res);
   assert.equal(res.status, 200);
   const body = (await res.json()) as ArtworkLookupResult;
   assert.equal(body.matched, false);
   assert.equal(calls, 0);
 });
 
-test("lookup by Steam appId fills missing hero/logo from SteamGridDB and caches JSON in R2", async () => {
-  const { env, r2 } = makeEnv();
-  let calls = 0;
+test("lookup by Steam appId fills missing hero/logo from SteamGridDB without touching R2", async () => {
   const mockFetch: FetchLike = async (input, init) => {
-    calls++;
     const u = String(input);
     if (init?.method === "HEAD" && u.endsWith("/1366540/header.jpg")) return new Response(null, { status: 200 });
     if (init?.method === "HEAD" && u.includes("/1366540/")) return new Response(null, { status: 404 });
@@ -100,35 +83,21 @@ test("lookup by Steam appId fills missing hero/logo from SteamGridDB and caches 
     return new Response(null, { status: 404 });
   };
 
-  const res1 = await handleArtworkRequest(
-    new Request("https://cache.amphora.build/v1/artwork/lookup?appId=1366540"),
-    env,
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?appId=1366540"),
+    makeEnv(),
     mockFetch,
   );
-  assert.ok(res1);
-  assert.equal(res1.headers.get("X-Artwork-Cache"), "miss");
-  const data = (await res1.json()) as ArtworkLookupResult;
+  assert.equal(res.status, 200);
+  const data = (await res.json()) as ArtworkLookupResult;
   assert.equal(data.matched, true);
   assert.equal(data.source, "mixed");
   assert.equal(data.coverUrl, "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1366540/header.jpg");
   assert.equal(data.heroUrl, "https://cdn2.steamgriddb.com/hero/good.jpg");
   assert.equal(data.logoUrl, "https://cdn2.steamgriddb.com/logo/dsp.png");
-  assert.equal(r2.store.has("artwork/v1/lookup/app-1366540.json"), true);
-
-  // Second request hits R2 JSON cache with 0 upstream calls
-  const prevCalls = calls;
-  const res2 = await handleArtworkRequest(
-    new Request("https://cache.amphora.build/v1/artwork/lookup?appId=1366540"),
-    env,
-    mockFetch,
-  );
-  assert.ok(res2);
-  assert.equal(res2.headers.get("X-Artwork-Cache"), "r2");
-  assert.equal(calls, prevCalls);
 });
 
 test("lookup resolves CJK Galgame via VNDB with strict SFW filter and merges SGDB logo", async () => {
-  const { env } = makeEnv();
   const mockFetch: FetchLike = async (input) => {
     const u = String(input);
     if (u.includes("storesearch")) return Response.json({ items: [] });
@@ -167,21 +136,19 @@ test("lookup resolves CJK Galgame via VNDB with strict SFW filter and merges SGD
     return new Response(null, { status: 404 });
   };
 
-  const res = await handleArtworkRequest(
-    new Request("https://cache.amphora.build/v1/artwork/lookup?title=%E5%91%BD%E8%BF%90%E7%9F%B3%E4%B9%8B%E9%97%A8"),
-    env,
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=%E5%91%BD%E8%BF%90%E7%9F%B3%E4%B9%8B%E9%97%A8"),
+    makeEnv(),
     mockFetch,
   );
-  assert.ok(res);
   const body = (await res.json()) as ArtworkLookupResult;
   assert.equal(body.matched, true);
   assert.equal(body.vndbId, "v2002");
-  assert.equal(body.heroUrl, "https://t.vndb.org/sf/lab.jpg"); // SFW screenshot picked, NSFW rejected!
-  assert.equal(body.logoUrl, "https://cdn2.steamgriddb.com/logo/sg.png"); // Merged from SGDB!
+  assert.equal(body.heroUrl, "https://t.vndb.org/sf/lab.jpg");
+  assert.equal(body.logoUrl, "https://cdn2.steamgriddb.com/logo/sg.png");
 });
 
 test("search merges Steam, SteamGridDB, and VNDB deduplicated results", async () => {
-  const { env } = makeEnv();
   const mockFetch: FetchLike = async (input) => {
     const u = String(input);
     if (u.includes("storesearch")) {
@@ -208,16 +175,23 @@ test("search merges Steam, SteamGridDB, and VNDB deduplicated results", async ()
     return new Response(null, { status: 404 });
   };
 
-  const res = await handleArtworkRequest(
-    new Request("https://cache.amphora.build/v1/artwork/search?q=Hollow%20Knight"),
-    env,
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/search?q=Hollow%20Knight"),
+    makeEnv(),
     mockFetch,
   );
-  assert.ok(res);
   assert.equal(res.status, 200);
   const body = (await res.json()) as ArtworkSearchResponse;
   assert.equal(body.results.length, 2);
   assert.equal(body.results[0].source, "steam");
   assert.equal(body.results[1].source, "steamgriddb");
   assert.equal(body.results[1].coverUrl, "https://cdn2.steamgriddb.com/grid/silksong.png");
+});
+
+test("ARTWORK_DISABLED kill switch returns 503 independently", async () => {
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?appId=1366540"),
+    makeEnv({ ARTWORK_DISABLED: "true" }),
+  );
+  assert.equal(res.status, 503);
 });

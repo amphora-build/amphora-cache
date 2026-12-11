@@ -1,12 +1,8 @@
-import { handleArtworkRequest } from "./artwork.ts";
-
 export interface Env {
   CACHE_BUCKET: R2Bucket;
   MERGE_TOKEN?: string;
   REMOTE_DISABLED?: string;
   SUBMIT_DISABLED?: string;
-  STEAMGRIDDB_API_KEY?: string;
-  ARTWORK_DISABLED?: string;
 }
 
 export interface PoolMeta {
@@ -319,8 +315,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         fixesBundle: "/v1/fixes/v1.json",
         runtimeMeta: "/v1/runtime/p:protocol.meta.json",
         runtimeManifest: "/v1/runtime/p:protocol.json",
-        artworkLookup: "/v1/artwork/lookup?appId=&title=",
-        artworkSearch: "/v1/artwork/search?q=",
       },
     });
     logEvent(request, startedAt, { event: "health", status: 200 });
@@ -345,17 +339,6 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       logEvent(request, startedAt, { event: "edge_cache_hit", status: cached.status });
       return cached;
     }
-  }
-
-  // Public GET /v1/artwork/lookup and /v1/artwork/search (Steam + SteamGridDB + VNDB)
-  const artworkRes = await handleArtworkRequest(request, env);
-  if (artworkRes) {
-    logEvent(request, startedAt, {
-      event: path === "/v1/artwork/search" ? "artwork_search" : "artwork_lookup",
-      status: artworkRes.status,
-      cache: artworkRes.headers.get("X-Artwork-Cache") ?? "edge",
-    });
-    return artworkRes;
   }
 
   // Public GET/HEAD /v1/runtime/p:protocol.meta.json and /v1/runtime/p:protocol.json
