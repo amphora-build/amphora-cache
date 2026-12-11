@@ -108,8 +108,15 @@ export function cleanGameTitle(raw: string): string {
   return s;
 }
 
+const NON_BASE_EDITION_RE =
+  /(?:(?:^|[\s\-:：/／~～(（【])(?:demo|trial|prologue|soundtrack|original soundtrack|ost|artbook|digital artbook|season pass|expansion pass|upgrade|dlc)|(?:体验版|体験版|试玩版|試玩版|原声音轨|原声带|原声集|美术集|设定集|升级包|季票|扩充票))(?=$|[\s\-:：/／~～)）】])/i;
+
+const SUBTITLE_SPLIT_RE = /\s*(?:[:：~～—–]|\s+-\s+)\s*/;
+const ALIAS_SPLIT_RE = /\s+[/|／｜]\s+/;
+
 export function normalizeForCompare(raw: string): string {
   return cleanGameTitle(raw)
+    .normalize("NFKC")
     .toLowerCase()
     .replace(/['’`´]/g, "")
     .replace(/[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g, " ")
@@ -132,20 +139,66 @@ export function isLikelyNonGame(title: string, exe?: string): boolean {
   return false;
 }
 
+function extractBilingualSegments(cleanedNfkc: string): string[] {
+  if (!CJK_RE.test(cleanedNfkc) || !/[a-zA-Z]{2,}/.test(cleanedNfkc)) return [];
+  const out: string[] = [];
+  const leadCjk = cleanedNfkc.match(/^([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af0-9\s·・]+?)\s+([a-zA-Z].+)$/);
+  if (leadCjk) {
+    out.push(leadCjk[1], leadCjk[2]);
+  }
+  const leadLatin = cleanedNfkc.match(/^([a-zA-Z0-9\s'’&!.,-]+?)\s+([\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af].+)$/);
+  if (leadLatin) {
+    out.push(leadLatin[1], leadLatin[2]);
+  }
+  return out;
+}
+
 export function titleMatchScore(query: string, candidate: string): number {
-  const q = normalizeForCompare(query);
-  const c = normalizeForCompare(candidate);
+  const cleanQ = cleanGameTitle(query).normalize("NFKC");
+  const cleanC = cleanGameTitle(candidate).normalize("NFKC");
+  const q = normalizeForCompare(cleanQ);
+  const c = normalizeForCompare(cleanC);
   if (!q || !c) return 0;
-  if (q === c) return 1.0;
+
+  const candidateIsExtra = NON_BASE_EDITION_RE.test(cleanC) && !NON_BASE_EDITION_RE.test(cleanQ);
+  const finish = (score: number): number => (candidateIsExtra ? Math.min(score, 0.55) : score);
+
+  if (q === c) return finish(1.0);
 
   const qCompact = q.replace(/\s+/g, "");
   const cCompact = c.replace(/\s+/g, "");
-  if (qCompact === cCompact) return 0.98;
+  if (qCompact === cCompact) return finish(0.98);
+
+  const minExactLen = CJK_RE.test(qCompact) ? 2 : 4;
+
+  // Slash/pipe bilingual aliases (e.g. "Palworld / 幻兽帕鲁")
+  const aliasParts = cleanC.split(ALIAS_SPLIT_RE);
+  if (aliasParts.length >= 2 && aliasParts.length <= 3 && qCompact.length >= minExactLen) {
+    for (const part of aliasParts) {
+      const pCompact = normalizeForCompare(part).replace(/\s+/g, "");
+      if (pCompact && pCompact === qCompact) return finish(0.96);
+    }
+  }
+
+  // Space-separated bilingual titles (e.g. "暖雪 Warm Snow", "仁王2 Complete Edition")
+  if (qCompact.length >= minExactLen) {
+    for (const seg of extractBilingualSegments(cleanC)) {
+      const sCompact = normalizeForCompare(seg).replace(/\s+/g, "");
+      if (sCompact && sCompact === qCompact) return finish(0.92);
+    }
+  }
+
+  // Candidate with subtitle after separator (e.g. "太吾绘卷：天幕心帷", "The Witcher 3: Wild Hunt")
+  const subParts = cleanC.split(SUBTITLE_SPLIT_RE);
+  if (subParts.length >= 2 && qCompact.length >= minExactLen) {
+    const baseCompact = normalizeForCompare(subParts[0]).replace(/\s+/g, "");
+    if (baseCompact && baseCompact === qCompact) return finish(0.86);
+  }
 
   if (qCompact.length >= 3 && cCompact.length >= 3) {
     if (cCompact.includes(qCompact) || qCompact.includes(cCompact)) {
       const ratio = Math.min(qCompact.length, cCompact.length) / Math.max(qCompact.length, cCompact.length);
-      if (ratio >= 0.6) return 0.72 + ratio * 0.23;
+      if (ratio >= 0.6) return finish(0.72 + ratio * 0.23);
     }
   }
 
@@ -157,5 +210,5 @@ export function titleMatchScore(query: string, candidate: string): number {
     if (cTokens.has(t)) inter++;
   }
   const union = qTokens.size + cTokens.size - inter;
-  return union > 0 ? inter / union : 0;
+  return finish(union > 0 ? inter / union : 0);
 }

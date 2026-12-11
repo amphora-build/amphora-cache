@@ -347,6 +347,101 @@ test("Bangumi CJK fallback catches non-VN games missed by Steam/SGDB/VNDB", asyn
   assert.equal(body.coverUrl, "https://lain.bgm.tv/pic/cover/l/rance10.jpg");
 });
 
+test("titleMatchScore handles subtitles, bilingual Steam titles, NFKC digits, and penalizes demos/OSTs", () => {
+  assert.ok(titleMatchScore("太吾绘卷", "太吾绘卷：天幕心帷") >= 0.85);
+  assert.ok(titleMatchScore("The Witcher 3", "The Witcher 3: Wild Hunt") >= 0.85);
+  assert.ok(titleMatchScore("暖雪", "暖雪 Warm Snow") >= 0.9);
+  assert.ok(titleMatchScore("幻兽帕鲁", "Palworld / 幻兽帕鲁") >= 0.95);
+  assert.ok(titleMatchScore("仁王2", "仁王２ Complete Edition") >= 0.9);
+  assert.ok(titleMatchScore("烟火", "生生不息：烟火") < 0.6);
+  assert.ok(titleMatchScore("千恋万花", "千恋＊万花 体验版") < 0.6);
+  assert.ok(titleMatchScore("戴森球计划", "戴森球计划 - 原声音轨") < 0.6);
+  assert.ok(titleMatchScore("黑神话：悟空", "黑神话：悟空 豪华升级包") < 0.6);
+  assert.ok(titleMatchScore("Hollow Knight", "Hollow Knight") > titleMatchScore("Hollow Knight", "Hollow Knight: Silksong"));
+});
+
+test("Steam storesearch routes CJK/Japanese/English locales and matches Chinese subtitle titles", async () => {
+  const seenUrls: string[] = [];
+  const mockFetch: FetchLike = async (input, init) => {
+    const u = String(input);
+    if (u.includes("storesearch")) {
+      seenUrls.push(u);
+      if (u.includes("l=schinese&cc=US")) {
+        return Response.json({ items: [{ id: 838350, name: "太吾绘卷：天幕心帷" }] });
+      }
+      return Response.json({ items: [] });
+    }
+    if (init?.method === "HEAD" && u.includes("/838350/")) return new Response(null, { status: 200 });
+    if (u.includes("api.vndb.org")) return Response.json({ results: [] });
+    if (u.includes("/search/autocomplete/")) return Response.json({ success: true, data: [] });
+    return new Response(null, { status: 404 });
+  };
+
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=%E5%A4%AA%E5%90%BE%E7%BB%98%E5%8D%B7"),
+    makeEnv(),
+    mockFetch,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as ArtworkLookupResult;
+  assert.equal(body.matched, true);
+  assert.equal(body.source, "steam");
+  assert.equal(body.steamAppId, 838350);
+  assert.ok(seenUrls.some((u) => u.includes("l=schinese&cc=US")));
+
+  // Japanese kana routes to japanese/JP
+  await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/search?q=%E3%82%B5%E3%83%8E%E3%83%90%E3%82%A6%E3%82%A3%E3%83%83%E3%83%81"),
+    makeEnv(),
+    mockFetch,
+  );
+  assert.ok(seenUrls.some((u) => u.includes("l=japanese&cc=JP")));
+});
+
+test("Bangumi 401 expired token retries anonymously without breaking lookups", async () => {
+  let bgmCalls = 0;
+  let sawAnonymousRetry = false;
+  const mockFetch: FetchLike = async (input, init) => {
+    const u = String(input);
+    if (u.includes("storesearch")) return Response.json({ items: [] });
+    if (u.includes("/search/autocomplete/")) return Response.json({ success: true, data: [] });
+    if (u.includes("api.vndb.org")) return Response.json({ results: [] });
+    if (u.includes("api.bgm.tv/v0/search/subjects")) {
+      bgmCalls++;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers.Authorization) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const parsedBody = JSON.parse(String(init?.body ?? "{}")) as { filter?: Record<string, unknown> };
+      assert.equal("nsfw" in (parsedBody.filter ?? {}), false);
+      sawAnonymousRetry = true;
+      return Response.json({
+        data: [
+          {
+            id: 226254,
+            name: "ランス10",
+            name_cn: "兰斯10",
+            images: { large: "https://lain.bgm.tv/pic/cover/l/rance10.jpg" },
+          },
+        ],
+      });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const res = await handleArtworkWorkerRequest(
+    new Request("https://artwork.amphora.build/v1/artwork/lookup?title=%E5%85%B0%E6%96%AF10"),
+    makeEnv({ BANGUMI_TOKEN: "expired-token" }),
+    mockFetch,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as ArtworkLookupResult;
+  assert.equal(bgmCalls, 2);
+  assert.equal(sawAnonymousRetry, true);
+  assert.equal(body.matched, true);
+  assert.equal(body.bangumiId, 226254);
+});
+
 test("ARTWORK_DISABLED kill switch returns 503 independently", async () => {
   const res = await handleArtworkWorkerRequest(
     new Request("https://artwork.amphora.build/v1/artwork/lookup?appId=1366540"),

@@ -92,8 +92,21 @@ export async function fetchSteamAssetsByAppId(fetchFn: FetchLike, appId: number)
   };
 }
 
+const KANA_RE = /[\u3040-\u30ff]/;
+const HANGUL_RE = /[\uac00-\ud7af]/;
+const HAN_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+export function steamLocaleForQuery(query: string): { l: string; cc: string } {
+  if (KANA_RE.test(query)) return { l: "japanese", cc: "JP" };
+  if (HANGUL_RE.test(query)) return { l: "koreana", cc: "KR" };
+  // Use cc=US with l=schinese so localized CN titles are returned without CN storefront region locks.
+  if (HAN_RE.test(query)) return { l: "schinese", cc: "US" };
+  return { l: "english", cc: "US" };
+}
+
 export async function searchSteamStore(fetchFn: FetchLike, query: string): Promise<SteamSearchItem[]> {
-  const url = `${STEAM_SEARCH_API}?term=${encodeURIComponent(query)}&l=english&cc=US`;
+  const { l, cc } = steamLocaleForQuery(query);
+  const url = `${STEAM_SEARCH_API}?term=${encodeURIComponent(query)}&l=${l}&cc=${cc}`;
   const res = await fetchWithTimeout(fetchFn, url);
   if (!res || !res.ok) return [];
   try {
@@ -355,16 +368,22 @@ export async function queryVndb(
     options?.includeScreenshots === false
       ? "id, title, alttitle, aliases, image{url, dims}"
       : "id, title, alttitle, aliases, titles{title, lang, main}, image{url, dims}, screenshots{url, dims}";
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (options?.token) headers.Authorization = `Token ${options.token}`;
   const isSearchFilter = Array.isArray(filters) && filters[0] === "search";
   const bodyPayload: Record<string, unknown> = { filters, fields, results };
   if (isSearchFilter) bodyPayload.sort = "searchrank";
-  const res = await fetchWithTimeout(fetchFn, VNDB_API, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(bodyPayload),
-  });
+  const send = (useToken?: string) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (useToken) headers.Authorization = `Token ${useToken}`;
+    return fetchWithTimeout(fetchFn, VNDB_API, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyPayload),
+    });
+  };
+  let res = await send(options?.token);
+  if (options?.token && res && (res.status === 401 || res.status === 403)) {
+    res = await send(undefined);
+  }
   if (!res) return { items: [], rateLimited: false };
   if (res.status === 429) {
     await markUpstreamCooldown(VNDB_COOLDOWN_KEY, res.headers.get("Retry-After"));
@@ -414,15 +433,21 @@ export async function queryBangumiGames(
   if (await isUpstreamCoolingDown(BANGUMI_COOLDOWN_KEY)) {
     return { items: [], rateLimited: true };
   }
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const filter: Record<string, unknown> = { type: [4] };
-  if (token) filter.nsfw = null;
-  const res = await fetchWithTimeout(fetchFn, `${BANGUMI_API}/search/subjects?limit=${limit}`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ keyword, filter }),
-  });
+  const send = (useToken?: string) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (useToken) headers.Authorization = `Bearer ${useToken}`;
+    const filter: Record<string, unknown> = { type: [4] };
+    if (useToken) filter.nsfw = null;
+    return fetchWithTimeout(fetchFn, `${BANGUMI_API}/search/subjects?limit=${limit}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ keyword, filter }),
+    });
+  };
+  let res = await send(token);
+  if (token && res && (res.status === 401 || res.status === 403)) {
+    res = await send(undefined);
+  }
   if (!res) return { items: [], rateLimited: false };
   if (res.status === 429) {
     await markUpstreamCooldown(BANGUMI_COOLDOWN_KEY, res.headers.get("Retry-After"));
@@ -443,11 +468,16 @@ export async function fetchBangumiSubjectById(
   token?: string,
 ): Promise<BangumiSubject | null> {
   if (await isUpstreamCoolingDown(BANGUMI_COOLDOWN_KEY)) return null;
-  const res = await fetchWithTimeout(
-    fetchFn,
-    `${BANGUMI_API}/subjects/${id}`,
-    token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
-  );
+  const send = (useToken?: string) =>
+    fetchWithTimeout(
+      fetchFn,
+      `${BANGUMI_API}/subjects/${id}`,
+      useToken ? { headers: { Authorization: `Bearer ${useToken}` } } : undefined,
+    );
+  let res = await send(token);
+  if (token && res && (res.status === 401 || res.status === 403)) {
+    res = await send(undefined);
+  }
   if (!res) return null;
   if (res.status === 429) {
     await markUpstreamCooldown(BANGUMI_COOLDOWN_KEY, res.headers.get("Retry-After"));
