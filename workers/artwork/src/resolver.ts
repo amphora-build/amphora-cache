@@ -366,12 +366,20 @@ export async function searchArtwork(
     const extraSgdb = sgdbItems.filter((g) => !seenTitles.has(normalizeForCompare(g.name))).slice(0, 4);
     const sgdbPreviews = await Promise.all(
       extraSgdb.map(async (g) => {
-        const grids = await sgdbGet<SgdbAsset[]>(
+        const wideGrids = await sgdbGet<SgdbAsset[]>(
           fetchFn,
           sgdbKey,
           `/grids/game/${g.id}?dimensions=920x430,460x215&mimes=image/jpeg,image/png,image/webp&humor=false&epilepsy=false`,
         );
-        const cover = pickBestSgdbAsset(grids, true);
+        let cover = pickBestSgdbAsset(wideGrids, true);
+        if (!cover) {
+          const anyGrids = await sgdbGet<SgdbAsset[]>(
+            fetchFn,
+            sgdbKey,
+            `/grids/game/${g.id}?mimes=image/jpeg,image/png,image/webp&humor=false&epilepsy=false`,
+          );
+          cover = pickBestSgdbAsset(anyGrids, true);
+        }
         return { g, cover };
       }),
     );
