@@ -44,6 +44,36 @@ class PublishRuntimeSigningTest(unittest.TestCase):
         # Different protocol must fail verification
         self.assertFalse(rt_mod.verify_runtime_signature(2, 1, sha, size, updated_at, signed["signature"], pub_pem))
 
+    def test_manifest_from_recipe_propagates_channel_seq(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe_path = pathlib.Path(tmp) / "recipe.json"
+            recipe_path.write_text(
+                json.dumps(
+                    {
+                        "format": 1,
+                        "id": "2026.12-m3.29",
+                        "channelSeq": 29,
+                        "runtime": {
+                            "name": "amphora-wine-test",
+                            "url": "https://example.invalid/amphora-wine-test.tar.xz",
+                            "sha256": "ab" * 32,
+                            "size": 100,
+                            "files": 10,
+                            "bytes": 200,
+                        },
+                        "components": ["wine"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw = rt_mod._manifest_from_recipe(recipe_path, 1, "2026-12-13T12:00:00Z", "Test notes")
+            parsed = json.loads(raw.decode("utf-8"))
+            self.assertEqual(parsed["channelSeq"], 29)
+            self.assertEqual(parsed["notes"], "Test notes")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -130,6 +130,9 @@ def _manifest_from_recipe(recipe_path: pathlib.Path, protocol: int, updated_at: 
         "runtime": recipe["runtime"],
         "components": recipe.get("components", []),
     }
+    channel_seq = recipe.get("channelSeq")
+    if isinstance(channel_seq, int) and not isinstance(channel_seq, bool) and channel_seq > 0:
+        manifest["channelSeq"] = channel_seq
     if recipe.get("mono") is not None:
         manifest["mono"] = recipe["mono"]
     if notes.strip():
