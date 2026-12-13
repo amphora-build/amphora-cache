@@ -28,7 +28,7 @@ All three public channels share one Cloudflare Worker, one R2 bucket (`amphora-c
 
 ## Pool Signing
 
-Every published pool's `meta.json` and `index.json` entry carries `signature` (128-char lowercase hex) and `keyId` (`amphora-cache-2026-12`). The merger signs offline with the `SIGNING_PRIVATE_KEY` secret (PKCS#8 PEM Ed25519; the Worker never sees the private key). The `:sdk` verifies RFC 8032 Ed25519 over the UTF-8 bytes of the following, with no trailing newline:
+Every published pool's `meta.json` and `index.json` entry carries `signature` (128-char lowercase hex) and `keyId` (`amphora-cache-2026-12`). The merger signs offline with the `SIGNING_PRIVATE_KEY` secret (PKCS#8 PEM Ed25519; the Worker never sees the private key). The Worker enforces server-side Ed25519 verification on all `/internal/*` signed publish routes (`PUT /internal/runtime/p:protocol`, `PUT /internal/fixes/v1`, and pool publish/resign) using the public keys configured in `wrangler.toml` `[vars]` (`SIGNING_PUBLIC_KEYS`, returning `503` if unset). The `:sdk` verifies RFC 8032 Ed25519 over the UTF-8 bytes of the following, with no trailing newline:
 
 ```text
 amphora-foz-v1\n{bucket}\n{gameId}\n{sha256_lower}\n{size}\n{updatedAt}
