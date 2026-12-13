@@ -44,21 +44,26 @@ runs:
         SIGNING_KEY_ID: ${{ inputs.key-id }}
         SIGNING_PRIVATE_KEY: ${{ inputs.signing-private-key }}
         MERGE_TOKEN: ${{ inputs.merge-token }}
+        INPUT_BUNDLE: ${{ inputs.bundle }}
+        INPUT_FIXES_DIR: ${{ inputs.fixes-dir }}
+        INPUT_IF_CHANGED: ${{ inputs.if-changed }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         args=()
-        if [ -n "${{ inputs.bundle }}" ]; then
-          args+=(--bundle "${{ inputs.bundle }}")
-        elif [ -n "${{ inputs.fixes-dir }}" ]; then
-          args+=(--fixes-dir "${{ inputs.fixes-dir }}")
+        if [ -n "$INPUT_BUNDLE" ]; then
+          args+=(--bundle "$INPUT_BUNDLE")
+        elif [ -n "$INPUT_FIXES_DIR" ]; then
+          args+=(--fixes-dir "$INPUT_FIXES_DIR")
         else
           echo "ERROR: set either 'fixes-dir' or 'bundle'" >&2
           exit 1
         fi
-        if [ "${{ inputs.if-changed }}" = "true" ]; then
+        if [ "$INPUT_IF_CHANGED" = "true" ]; then
           args+=(--if-changed)
         fi
-        if [ "${{ inputs.dry-run }}" = "true" ]; then
+        if [ "$INPUT_DRY_RUN" = "true" ]; then
           args+=(--dry-run)
         fi
-        python3 "${{ github.action_path }}/../../../scripts/publish-fixes.py" "${args[@]}"
+        python3 "$ACTION_PATH/../../../scripts/publish-fixes.py" "${args[@]}"
