@@ -3,6 +3,14 @@ export interface Env {
   MERGE_TOKEN?: string;
   REMOTE_DISABLED?: string;
   SUBMIT_DISABLED?: string;
+  /**
+   * JSON object mapping Ed25519 `keyId` -> public key (SPKI PEM, SPKI base64, raw 32-byte hex, or raw 32-byte base64).
+   * Used to verify Ed25519 signatures on `/internal/*` publishes before writing to R2.
+   */
+  SIGNING_PUBLIC_KEYS?: string;
+  /** Optional single Ed25519 public key fallback paired with `SIGNING_KEY_ID` (default `amphora-cache-2026-12`). */
+  SIGNING_PUBLIC_KEY?: string;
+  SIGNING_KEY_ID?: string;
 }
 
 export interface PoolMeta {
@@ -61,6 +69,21 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const SIGNATURE_RE = /^[0-9a-f]{128}$/; // 64-byte Ed25519 signature, lowercase hex
 const KEY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const DEFAULT_SIGNING_KEY_ID = "amphora-cache-2026-12";
+const ED25519_RAW_PUBKEY_BYTES = 32;
+const ED25519_SPKI_PUBKEY_BYTES = 44;
+// ASN.1 SPKI prefix for Ed25519 (OID 1.3.101.112): 30 2a 30 05 06 03 2b 65 70 03 21 00
+const ED25519_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+const MAX_INDEX_WRITE_RETRIES = 5;
+
+export class PoolIndexConflictError extends Error {
+  constructor(bucket: string) {
+    super(`concurrent index.json update conflict for bucket ${bucket}`);
+    this.name = "PoolIndexConflictError";
+  }
+}
 
 async function readMagicPrefixAndBuildStream(
   body: ReadableStream<Uint8Array>,
@@ -194,32 +217,225 @@ function parsePoolSigning(raw: {
   return { ok: true, value: { updatedAt, signature, keyId } };
 }
 
+function hexToBytes(hex: string): Uint8Array | null {
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function base64ToBytes(b64: string): Uint8Array | null {
+  const normalized = b64.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+  if (normalized.length === 0) return null;
+  const mod = normalized.length % 4;
+  if (mod === 1) return null;
+  const padded = mod === 0 ? normalized : normalized + "=".repeat(4 - mod);
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(padded)) return null;
+  try {
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function hasPrefix(bytes: Uint8Array, prefix: Uint8Array): boolean {
+  if (bytes.byteLength < prefix.byteLength) return false;
+  for (let i = 0; i < prefix.byteLength; i++) {
+    if (bytes[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+async function importEd25519PublicKey(encoded: string): Promise<CryptoKey | null> {
+  const trimmed = encoded.trim();
+  if (!trimmed) return null;
+
+  const pemNormalized = trimmed.includes("\\n") && !trimmed.includes("\n") ? trimmed.replace(/\\n/g, "\n") : trimmed;
+  let format: "spki" | "raw";
+  let keyBytes: Uint8Array | null;
+
+  if (pemNormalized.includes("-----BEGIN PUBLIC KEY-----")) {
+    const body = pemNormalized
+      .replace(/-----BEGIN PUBLIC KEY-----/g, "")
+      .replace(/-----END PUBLIC KEY-----/g, "")
+      .replace(/\s+/g, "");
+    keyBytes = base64ToBytes(body);
+    if (!keyBytes || keyBytes.byteLength !== ED25519_SPKI_PUBKEY_BYTES || !hasPrefix(keyBytes, ED25519_SPKI_PREFIX)) {
+      return null;
+    }
+    format = "spki";
+  } else if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    keyBytes = hexToBytes(trimmed);
+    format = "raw";
+  } else {
+    keyBytes = base64ToBytes(trimmed);
+    if (!keyBytes) return null;
+    if (keyBytes.byteLength === ED25519_RAW_PUBKEY_BYTES) {
+      format = "raw";
+    } else if (keyBytes.byteLength === ED25519_SPKI_PUBKEY_BYTES && hasPrefix(keyBytes, ED25519_SPKI_PREFIX)) {
+      format = "spki";
+    } else {
+      return null;
+    }
+  }
+
+  if (!keyBytes) return null;
+  try {
+    return await crypto.subtle.importKey(format, keyBytes, { name: "Ed25519" }, false, ["verify"]);
+  } catch {
+    return null;
+  }
+}
+
+function resolveSigningPublicKeys(
+  env: Env,
+): { ok: true; keys: Record<string, string> } | { ok: false; status: number; error: string } {
+  const keys: Record<string, string> = Object.create(null);
+
+  const singleKey = env.SIGNING_PUBLIC_KEY?.trim();
+  if (singleKey) {
+    const singleKeyId = env.SIGNING_KEY_ID?.trim() || DEFAULT_SIGNING_KEY_ID;
+    if (!KEY_ID_RE.test(singleKeyId)) {
+      return { ok: false, status: 503, error: "invalid signing public key configuration" };
+    }
+    keys[singleKeyId] = singleKey;
+  }
+
+  const rawMap = env.SIGNING_PUBLIC_KEYS?.trim();
+  if (rawMap) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawMap);
+    } catch {
+      return { ok: false, status: 503, error: "invalid signing public key configuration" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, status: 503, error: "invalid signing public key configuration" };
+    }
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!KEY_ID_RE.test(k) || typeof v !== "string" || !v.trim()) {
+        return { ok: false, status: 503, error: "invalid signing public key configuration" };
+      }
+      keys[k] = v.trim();
+    }
+  }
+
+  if (Object.keys(keys).length === 0) {
+    return { ok: false, status: 503, error: "signing public keys not configured" };
+  }
+  return { ok: true, keys };
+}
+
+export function canonicalPoolMessage(
+  bucket: string,
+  gameId: string,
+  sha256: string,
+  size: number,
+  updatedAt: string,
+): Uint8Array {
+  return new TextEncoder().encode(`amphora-foz-v1\n${bucket}\n${gameId}\n${sha256.toLowerCase()}\n${size}\n${updatedAt}`);
+}
+
+export function canonicalFixesMessage(
+  format: number,
+  sha256: string,
+  size: number,
+  updatedAt: string,
+): Uint8Array {
+  return new TextEncoder().encode(`amphora-fixes-v1\n${format}\n${sha256.toLowerCase()}\n${size}\n${updatedAt}`);
+}
+
+export function canonicalRuntimeMessage(
+  protocol: number,
+  format: number,
+  sha256: string,
+  size: number,
+  updatedAt: string,
+): Uint8Array {
+  return new TextEncoder().encode(`amphora-runtime-v1\n${protocol}\n${format}\n${sha256.toLowerCase()}\n${size}\n${updatedAt}`);
+}
+
+export async function verifyEd25519Signature(
+  env: Env,
+  keyId: string,
+  signatureHex: string,
+  message: Uint8Array,
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  const configured = resolveSigningPublicKeys(env);
+  if (!configured.ok) return configured;
+
+  const encodedPub = Object.prototype.hasOwnProperty.call(configured.keys, keyId) ? configured.keys[keyId] : undefined;
+  if (!encodedPub) {
+    return { ok: false, status: 403, error: "unknown signing keyId" };
+  }
+
+  const pubKey = await importEd25519PublicKey(encodedPub);
+  if (!pubKey) {
+    return { ok: false, status: 503, error: "invalid signing public key configuration" };
+  }
+
+  const sigBytes = hexToBytes(signatureHex);
+  if (!sigBytes || sigBytes.byteLength !== 64) {
+    return { ok: false, status: 400, error: "invalid signature" };
+  }
+
+  const valid = await crypto.subtle.verify({ name: "Ed25519" }, pubKey, sigBytes, message);
+  if (!valid) {
+    return { ok: false, status: 403, error: "invalid ed25519 signature" };
+  }
+  return { ok: true };
+}
+
 async function readPoolMeta(env: Env, bucket: string, gameId: string): Promise<Partial<PoolMeta> | undefined> {
   const obj = await env.CACHE_BUCKET.get(`pool/foz/${bucket}/${gameId}.meta.json`);
   return obj ? ((await obj.json()) as Partial<PoolMeta>) : undefined;
 }
 
 // Persists pool meta.json and mirrors it (incl. signature/keyId) into the per-bucket index.json.
-async function writePoolMeta(env: Env, meta: PoolMeta): Promise<void> {
+// Uses R2 conditional puts (etagMatches / etagDoesNotMatch: "*") with bounded retries so concurrent
+// updates to the same bucket never silently drop pool entries.
+export async function writePoolMeta(env: Env, meta: PoolMeta): Promise<void> {
   const { bucket, gameId } = meta;
   const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
   await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.meta.json`, JSON.stringify(meta, null, 2), jsonMeta);
 
   const indexKey = `pool/foz/${bucket}/index.json`;
-  const prevIndexObj = await env.CACHE_BUCKET.get(indexKey);
-  const now = new Date().toISOString();
-  const index: BucketIndex = prevIndexObj
-    ? ((await prevIndexObj.json()) as BucketIndex)
-    : { format: 1, bucket, updatedAt: now, games: {} };
-  index.updatedAt = now;
-  index.games[gameId] = {
+  const gameEntry = {
     sha256: meta.sha256,
     size: meta.size,
     updatedAt: meta.updatedAt,
     ...(meta.exeName ? { exeName: meta.exeName } : {}),
     ...(meta.signature && meta.keyId ? { signature: meta.signature, keyId: meta.keyId } : {}),
   };
-  await env.CACHE_BUCKET.put(indexKey, JSON.stringify(index, null, 2), jsonMeta);
+
+  for (let attempt = 0; attempt <= MAX_INDEX_WRITE_RETRIES; attempt++) {
+    const prevIndexObj = await env.CACHE_BUCKET.get(indexKey);
+    const now = new Date().toISOString();
+    const index: BucketIndex = prevIndexObj
+      ? ((await prevIndexObj.json()) as BucketIndex)
+      : { format: 1, bucket, updatedAt: now, games: {} };
+    index.updatedAt = now;
+    index.games[gameId] = gameEntry;
+
+    const onlyIf: R2Conditional = prevIndexObj
+      ? { etagMatches: prevIndexObj.etag }
+      : { etagDoesNotMatch: "*" };
+    const written = await env.CACHE_BUCKET.put(indexKey, JSON.stringify(index, null, 2), {
+      ...jsonMeta,
+      onlyIf,
+    });
+    if (written !== null) {
+      return;
+    }
+  }
+  throw new PoolIndexConflictError(bucket);
 }
 
 function isFlagEnabled(val: string | undefined): boolean {
@@ -998,6 +1214,26 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       }
       const signing = parsePoolSigning(payload);
       if (!signing.ok) return json({ error: signing.error }, 400);
+      if (signing.value.signature) {
+        const verified = await verifyEd25519Signature(
+          env,
+          signing.value.keyId!,
+          signing.value.signature,
+          canonicalPoolMessage(bucket, gameId, sha, size, signing.value.updatedAt!),
+        );
+        if (!verified.ok) {
+          logEvent(request, startedAt, {
+            event: "internal_pool_publish",
+            bucket,
+            gameId: gameId.slice(0, 16),
+            status: verified.status,
+            multipart: true,
+            reason: verified.error,
+            keyId: signing.value.keyId,
+          });
+          return json({ error: verified.error }, verified.status);
+        }
+      }
       const key = `pool/foz/${bucket}/${gameId}.foz`;
       const upload = env.CACHE_BUCKET.resumeMultipartUpload(key, uploadId);
       const obj = await upload.complete(parts);
@@ -1020,7 +1256,20 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         signature: signing.value.signature,
         keyId: signing.value.keyId,
       };
-      await writePoolMeta(env, meta);
+      try {
+        await writePoolMeta(env, meta);
+      } catch (err) {
+        if (err instanceof PoolIndexConflictError) {
+          logEvent(request, startedAt, {
+            event: "internal_pool_index_conflict",
+            bucket,
+            gameId: gameId.slice(0, 16),
+            status: 409,
+          });
+          return json({ error: err.message }, 409);
+        }
+        throw err;
+      }
 
       logEvent(request, startedAt, {
         event: "internal_pool_publish",
@@ -1077,6 +1326,23 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           409,
         );
       }
+      const verified = await verifyEd25519Signature(
+        env,
+        signing.value.keyId!,
+        signing.value.signature,
+        canonicalPoolMessage(bucket, gameId, sha, size, signing.value.updatedAt!),
+      );
+      if (!verified.ok) {
+        logEvent(request, startedAt, {
+          event: "internal_pool_resign",
+          bucket,
+          gameId: gameId.slice(0, 16),
+          status: verified.status,
+          reason: verified.error,
+          keyId: signing.value.keyId,
+        });
+        return json({ error: verified.error }, verified.status);
+      }
       const meta: PoolMeta = {
         gameId,
         bucket,
@@ -1088,7 +1354,20 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         signature: signing.value.signature,
         keyId: signing.value.keyId,
       };
-      await writePoolMeta(env, meta);
+      try {
+        await writePoolMeta(env, meta);
+      } catch (err) {
+        if (err instanceof PoolIndexConflictError) {
+          logEvent(request, startedAt, {
+            event: "internal_pool_index_conflict",
+            bucket,
+            gameId: gameId.slice(0, 16),
+            status: 409,
+          });
+          return json({ error: err.message }, 409);
+        }
+        throw err;
+      }
       logEvent(request, startedAt, {
         event: "internal_pool_resign",
         bucket,
@@ -1141,6 +1420,25 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         Number.isSafeInteger(declaredLen) &&
         request.body
       ) {
+        if (signing.value.signature) {
+          const verified = await verifyEd25519Signature(
+            env,
+            signing.value.keyId!,
+            signing.value.signature,
+            canonicalPoolMessage(bucket, gameId, declaredShaRaw, declaredLen, now),
+          );
+          if (!verified.ok) {
+            logEvent(request, startedAt, {
+              event: "internal_pool_publish",
+              bucket,
+              gameId: gameId.slice(0, 16),
+              status: verified.status,
+              reason: verified.error,
+              keyId: signing.value.keyId,
+            });
+            return json({ error: verified.error }, verified.status);
+          }
+        }
         const checked = await readMagicPrefixAndBuildStream(request.body, declaredLen);
         if (!checked.ok) {
           return json({ error: "invalid pool archive" }, 400);
@@ -1170,6 +1468,25 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         }
         sha = await sha256Hex(bytes);
         size = bytes.byteLength;
+        if (signing.value.signature) {
+          const verified = await verifyEd25519Signature(
+            env,
+            signing.value.keyId!,
+            signing.value.signature,
+            canonicalPoolMessage(bucket, gameId, sha, size, now),
+          );
+          if (!verified.ok) {
+            logEvent(request, startedAt, {
+              event: "internal_pool_publish",
+              bucket,
+              gameId: gameId.slice(0, 16),
+              status: verified.status,
+              reason: verified.error,
+              keyId: signing.value.keyId,
+            });
+            return json({ error: verified.error }, verified.status);
+          }
+        }
         await env.CACHE_BUCKET.put(`pool/foz/${bucket}/${gameId}.foz`, bytes, {
           httpMetadata: { contentType: "application/octet-stream" },
           customMetadata: {
@@ -1193,7 +1510,20 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         keyId: signing.value.keyId,
       };
       // Update meta.json and per-bucket index.json
-      await writePoolMeta(env, meta);
+      try {
+        await writePoolMeta(env, meta);
+      } catch (err) {
+        if (err instanceof PoolIndexConflictError) {
+          logEvent(request, startedAt, {
+            event: "internal_pool_index_conflict",
+            bucket,
+            gameId: gameId.slice(0, 16),
+            status: 409,
+          });
+          return json({ error: err.message }, 409);
+        }
+        throw err;
+      }
 
       logEvent(request, startedAt, {
         event: "internal_pool_publish",
@@ -1255,6 +1585,23 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       const declaredSha = request.headers.get("X-Content-Sha256")?.trim().toLowerCase();
       if (declaredSha && declaredSha !== sha) {
         return json({ error: "X-Content-Sha256 mismatch" }, 400);
+      }
+      const verified = await verifyEd25519Signature(
+        env,
+        signing.value.keyId,
+        signing.value.signature,
+        canonicalRuntimeMessage(protocol, 1, sha, bytes.byteLength, signing.value.updatedAt),
+      );
+      if (!verified.ok) {
+        logEvent(request, startedAt, {
+          event: "internal_runtime_publish",
+          protocol,
+          id: parsed.id,
+          status: verified.status,
+          reason: verified.error,
+          keyId: signing.value.keyId,
+        });
+        return json({ error: verified.error }, verified.status);
       }
       const meta = {
         format: 1,
@@ -1318,6 +1665,21 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       const declaredSha = request.headers.get("X-Content-Sha256")?.trim().toLowerCase();
       if (declaredSha && declaredSha !== sha) {
         return json({ error: "X-Content-Sha256 mismatch" }, 400);
+      }
+      const verified = await verifyEd25519Signature(
+        env,
+        signing.value.keyId,
+        signing.value.signature,
+        canonicalFixesMessage(1, sha, bytes.byteLength, signing.value.updatedAt),
+      );
+      if (!verified.ok) {
+        logEvent(request, startedAt, {
+          event: "internal_fixes_publish",
+          status: verified.status,
+          reason: verified.error,
+          keyId: signing.value.keyId,
+        });
+        return json({ error: verified.error }, verified.status);
       }
       const meta = {
         format: 1,

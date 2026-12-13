@@ -26,3 +26,6 @@ persist = true
 # Flip to "true" in Cloudflare Dashboard (or here) to pause uploads or disable the entire remote service immediately.
 REMOTE_DISABLED = "false"
 SUBMIT_DISABLED = "false"
+# Configure trusted Ed25519 public keys in Cloudflare Dashboard / secrets (or here) to verify signed /internal/* publishes:
+# SIGNING_PUBLIC_KEYS = '{"amphora-cache-2026-12":"MCowBQYDK2VwAyEA..."}'
+# (or single-key fallback: SIGNING_PUBLIC_KEY = "MCowBQYDK2VwAyEA..." with optional SIGNING_KEY_ID)

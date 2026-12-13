@@ -1,8 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { handleRequest, hasFozMagic, sha256Hex, type Env } from "../src/index.ts";
+import {
+  canonicalFixesMessage,
+  canonicalPoolMessage,
+  canonicalRuntimeMessage,
+  handleRequest,
+  hasFozMagic,
+  PoolIndexConflictError,
+  sha256Hex,
+  verifyEd25519Signature,
+  writePoolMeta,
+  type Env,
+  type PoolMeta,
+} from "../src/index.ts";
 
 class MemoryR2 {
+  version = 0;
   store = new Map<
     string,
     { bytes: Uint8Array; customMetadata?: Record<string, string>; httpMetadata?: Record<string, string>; etag: string }
@@ -15,7 +28,8 @@ class MemoryR2 {
     return {
       key,
       size: bytes.byteLength,
-      httpEtag: entry.etag,
+      etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
       customMetadata: entry.customMetadata,
       httpMetadata: entry.httpMetadata,
       body: new ReadableStream({
@@ -42,7 +56,8 @@ class MemoryR2 {
     return {
       key,
       size: entry.bytes.byteLength,
-      httpEtag: entry.etag,
+      etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
       customMetadata: entry.customMetadata,
     };
   }
@@ -50,7 +65,12 @@ class MemoryR2 {
   async put(
     key: string,
     value: Uint8Array | string | ArrayBuffer | ReadableStream<Uint8Array>,
-    opts?: { sha256?: string; customMetadata?: Record<string, string>; httpMetadata?: Record<string, string> },
+    opts?: {
+      sha256?: string;
+      customMetadata?: Record<string, string>;
+      httpMetadata?: Record<string, string>;
+      onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
+    },
   ) {
     let bytes: Uint8Array;
     if (typeof value === "string") {
@@ -82,13 +102,29 @@ class MemoryR2 {
     if (opts?.sha256 && opts.sha256.toLowerCase() !== sha) {
       throw new Error(`sha256 mismatch: expected ${opts.sha256}, got ${sha}`);
     }
+    if (opts?.onlyIf) {
+      const existing = this.store.get(key);
+      if (opts.onlyIf.etagMatches !== undefined) {
+        if (!existing || existing.etag !== opts.onlyIf.etagMatches) {
+          return null;
+        }
+      }
+      if (opts.onlyIf.etagDoesNotMatch !== undefined) {
+        if (opts.onlyIf.etagDoesNotMatch === "*") {
+          if (existing) return null;
+        } else if (existing && existing.etag === opts.onlyIf.etagDoesNotMatch) {
+          return null;
+        }
+      }
+    }
+    const etag = `${sha.slice(0, 16)}-${++this.version}`;
     this.store.set(key, {
       bytes,
       customMetadata: opts?.customMetadata,
       httpMetadata: opts?.httpMetadata,
-      etag: `"${sha.slice(0, 16)}"`,
+      etag,
     });
-    return { key, size: bytes.byteLength };
+    return { key, size: bytes.byteLength, etag, httpEtag: `"${etag}"` };
   }
 
   async list(opts?: { prefix?: string; limit?: number }) {
@@ -185,14 +221,15 @@ class MemoryR2 {
           off += b.byteLength;
         }
         const sha = await sha256Hex(merged);
+        const etag = `${sha.slice(0, 16)}-${++self.version}`;
         self.store.set(key, {
           bytes: merged,
           customMetadata: up.customMetadata,
           httpMetadata: up.httpMetadata,
-          etag: `"${sha.slice(0, 16)}"`,
+          etag,
         });
         self.uploads.delete(uploadId);
-        return { key, size: merged.byteLength };
+        return { key, size: merged.byteLength, etag, httpEtag: `"${etag}"` };
       },
       async abort() {
         self.uploads.delete(uploadId);
@@ -217,11 +254,40 @@ function makeFakeFoz(seed = 1, size = 128): Uint8Array {
 
 const GAME_ID = "20b0a083a72444ac3d5b55216b21ac83ea4e3837860b87d988859dc4a3d224aa";
 const BUCKET = "dxvk3-vkd3d3";
+const KEY_ID = "amphora-cache-2026-12";
+// RFC 8032 section 7.1 TEST 2 keypair (matches scripts/test_signing.py).
+const TEST_PRIV_PKCS8_B64 = "MC4CAQAwBQYDK2VwBCIEIEzNCJso/5banbbDRuwRTg9bijGfNaumJNqM9u1PuKb7";
+const TEST_PUB_SPKI_B64 = "MCowBQYDK2VwAyEAPUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=";
 
-function makeEnv(r2 = new MemoryR2()): Env {
+function b64ToUint8(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const testSigningKeyPromise = crypto.subtle.importKey(
+  "pkcs8",
+  b64ToUint8(TEST_PRIV_PKCS8_B64),
+  { name: "Ed25519" },
+  false,
+  ["sign"],
+);
+
+async function signMessageHex(message: Uint8Array, privKey?: CryptoKey): Promise<string> {
+  const key = privKey ?? (await testSigningKeyPromise);
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, message));
+  return Array.from(sig)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function makeEnv(r2 = new MemoryR2(), extra?: Partial<Env>): Env {
   return {
     CACHE_BUCKET: r2 as unknown as R2Bucket,
     MERGE_TOKEN: "test-merge-secret",
+    SIGNING_PUBLIC_KEYS: JSON.stringify({ [KEY_ID]: TEST_PUB_SPKI_B64 }),
+    ...extra,
   };
 }
 
@@ -524,8 +590,7 @@ test("REMOTE_DISABLED and SUBMIT_DISABLED server kill switches", async () => {
 });
 
 const AUTH = { Authorization: "Bearer test-merge-secret" };
-const SIGNATURE = "ab".repeat(64);
-const KEY_ID = "amphora-cache-2026-12";
+const DUMMY_SIGNATURE = "ab".repeat(64);
 const SIGNED_AT = "2026-12-05T06:13:00.123Z";
 
 async function readJson<T>(r2: MemoryR2, key: string): Promise<T> {
@@ -553,12 +618,13 @@ test("single PUT publish persists signature, keyId, and exact merger updatedAt",
   const env = makeEnv(r2);
   const foz = makeFakeFoz(11, 512);
   const sha = await sha256Hex(foz);
+  const signature = await signMessageHex(canonicalPoolMessage(BUCKET, GAME_ID, sha, foz.byteLength, SIGNED_AT));
 
   const res = await putPool(env, foz, {
     "Content-Length": String(foz.byteLength),
     "X-Content-Sha256": sha,
     "X-Amphora-Updated-At": SIGNED_AT,
-    "X-Amphora-Signature": SIGNATURE.toUpperCase(),
+    "X-Amphora-Signature": signature.toUpperCase(),
     "X-Amphora-Key-Id": KEY_ID,
   });
   assert.equal(res.status, 200);
@@ -566,20 +632,20 @@ test("single PUT publish persists signature, keyId, and exact merger updatedAt",
   const meta = await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
   assert.deepEqual(
     { sha256: meta.sha256, size: meta.size, updatedAt: meta.updatedAt, signature: meta.signature, keyId: meta.keyId },
-    { sha256: sha, size: 512, updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID },
+    { sha256: sha, size: 512, updatedAt: SIGNED_AT, signature, keyId: KEY_ID },
   );
   const entry = (await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID];
-  assert.deepEqual(entry, { sha256: sha, size: 512, updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID });
+  assert.deepEqual(entry, { sha256: sha, size: 512, updatedAt: SIGNED_AT, signature, keyId: KEY_ID });
 
   // Public endpoints expose the signed metadata
   const pubMeta = await handleRequest(new Request(`https://cache.test/v1/foz/${BUCKET}/${GAME_ID}.meta.json`), env);
-  assert.equal(((await pubMeta.json()) as StoredMeta).signature, SIGNATURE);
+  assert.equal(((await pubMeta.json()) as StoredMeta).signature, signature);
 
   // Malformed signing input is rejected before anything is written
   for (const bad of [
     { "X-Amphora-Updated-At": SIGNED_AT, "X-Amphora-Signature": "ab".repeat(63), "X-Amphora-Key-Id": KEY_ID },
-    { "X-Amphora-Updated-At": SIGNED_AT, "X-Amphora-Signature": SIGNATURE },
-    { "X-Amphora-Signature": SIGNATURE, "X-Amphora-Key-Id": KEY_ID },
+    { "X-Amphora-Updated-At": SIGNED_AT, "X-Amphora-Signature": DUMMY_SIGNATURE },
+    { "X-Amphora-Signature": DUMMY_SIGNATURE, "X-Amphora-Key-Id": KEY_ID },
     { "X-Amphora-Updated-At": "yesterday" },
   ]) {
     const rej = await putPool(env, makeFakeFoz(12, 512), bad);
@@ -604,6 +670,7 @@ test("multipart publish persists signature, keyId, and exact merger updatedAt", 
   const env = makeEnv(r2);
   const full = makeFakeFoz(21, 1024);
   const sha = await sha256Hex(full);
+  const signature = await signMessageHex(canonicalPoolMessage(BUCKET, GAME_ID, sha, full.byteLength, SIGNED_AT));
   const base = `https://cache.test/internal/pool/foz/${BUCKET}/${GAME_ID}/multipart`;
 
   const startRes = await handleRequest(
@@ -642,18 +709,22 @@ test("multipart publish persists signature, keyId, and exact merger updatedAt", 
     );
   const badRes = await complete({ updatedAt: SIGNED_AT, signature: "zz".repeat(64), keyId: KEY_ID });
   assert.equal(badRes.status, 400);
-  assert.ok(r2.uploads.has(uploadId), "invalid signature must be rejected before completing the upload");
+  assert.ok(r2.uploads.has(uploadId), "malformed signature must be rejected before completing the upload");
 
-  const compRes = await complete({ updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID });
+  const tamperedRes = await complete({ updatedAt: SIGNED_AT, signature: DUMMY_SIGNATURE, keyId: KEY_ID });
+  assert.equal(tamperedRes.status, 403);
+  assert.ok(r2.uploads.has(uploadId), "invalid ed25519 signature must be rejected before completing the upload");
+
+  const compRes = await complete({ updatedAt: SIGNED_AT, signature, keyId: KEY_ID });
   assert.equal(compRes.status, 200);
 
   const meta = await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
   assert.equal(meta.updatedAt, SIGNED_AT);
-  assert.equal(meta.signature, SIGNATURE);
+  assert.equal(meta.signature, signature);
   assert.equal(meta.keyId, KEY_ID);
   assert.equal(meta.submissions, 2);
   const entry = (await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID];
-  assert.deepEqual(entry, { sha256: sha, size: 1024, updatedAt: SIGNED_AT, signature: SIGNATURE, keyId: KEY_ID });
+  assert.deepEqual(entry, { sha256: sha, size: 1024, updatedAt: SIGNED_AT, signature, keyId: KEY_ID });
 });
 
 test("resign endpoint signs an existing pool in place and rejects mismatches", async () => {
@@ -675,7 +746,8 @@ test("resign endpoint signs an existing pool in place and rejects mismatches", a
       }),
       env,
     );
-  const good = { sha256: sha, size: 512, updatedAt: before.updatedAt, signature: SIGNATURE, keyId: KEY_ID };
+  const initialSig = await signMessageHex(canonicalPoolMessage(BUCKET, GAME_ID, sha, 512, before.updatedAt));
+  const good = { sha256: sha, size: 512, updatedAt: before.updatedAt, signature: initialSig, keyId: KEY_ID };
 
   assert.equal((await resign(good, GAME_ID, {})).status, 401);
   assert.equal((await resign({ ...good, sha256: "0".repeat(64) })).status, 409);
@@ -683,25 +755,27 @@ test("resign endpoint signs an existing pool in place and rejects mismatches", a
   assert.equal((await resign({ ...good, signature: undefined, keyId: undefined })).status, 400);
   assert.equal((await resign({ ...good, updatedAt: undefined })).status, 400);
   assert.equal((await resign(good, "f".repeat(64))).status, 404);
+  assert.equal((await resign({ ...good, signature: DUMMY_SIGNATURE })).status, 403);
   assert.equal((await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`)).signature, undefined);
 
   const ok = await resign(good);
   assert.equal(ok.status, 200);
   const meta = await readJson<StoredMeta & { exeName?: string }>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`);
-  assert.deepEqual(meta, { ...before, signature: SIGNATURE, keyId: KEY_ID });
+  assert.deepEqual(meta, { ...before, signature: initialSig, keyId: KEY_ID });
   const entry = (await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID];
   assert.deepEqual(entry, {
     sha256: sha,
     size: 512,
     updatedAt: before.updatedAt,
     exeName: "Heaven.exe",
-    signature: SIGNATURE,
+    signature: initialSig,
     keyId: KEY_ID,
   });
   assert.equal(r2.store.get(`pool/foz/${BUCKET}/${GAME_ID}.foz`), fozBefore, ".foz bytes must not be rewritten");
 
   // Re-sign with a new updatedAt updates both meta.json and index.json
-  const resigned = await resign({ ...good, updatedAt: SIGNED_AT });
+  const resignedSig = await signMessageHex(canonicalPoolMessage(BUCKET, GAME_ID, sha, 512, SIGNED_AT));
+  const resigned = await resign({ ...good, updatedAt: SIGNED_AT, signature: resignedSig });
   assert.equal(resigned.status, 200);
   assert.equal((await readJson<StoredMeta>(r2, `pool/foz/${BUCKET}/${GAME_ID}.meta.json`)).updatedAt, SIGNED_AT);
   assert.equal((await readJson<StoredIndex>(r2, `pool/foz/${BUCKET}/index.json`)).games[GAME_ID].updatedAt, SIGNED_AT);
@@ -771,6 +845,7 @@ test("per-game fixes publish, serve, ETag 304, and validation", async () => {
   );
 
   // Valid signed publish
+  const signature = await signMessageHex(canonicalFixesMessage(1, sha, bundleBytes.byteLength, SIGNED_AT));
   const pub = await handleRequest(
     new Request("https://cache.test/internal/fixes/v1", {
       method: "PUT",
@@ -778,7 +853,7 @@ test("per-game fixes publish, serve, ETag 304, and validation", async () => {
         Authorization: `Bearer ${env.MERGE_TOKEN}`,
         "X-Content-Sha256": sha,
         "X-Amphora-Updated-At": SIGNED_AT,
-        "X-Amphora-Signature": SIGNATURE,
+        "X-Amphora-Signature": signature,
         "X-Amphora-Key-Id": KEY_ID,
       },
       body: bundleBytes,
@@ -803,7 +878,7 @@ test("per-game fixes publish, serve, ETag 304, and validation", async () => {
     sha256: sha,
     size: bundleBytes.byteLength,
     updatedAt: SIGNED_AT,
-    signature: SIGNATURE,
+    signature,
     keyId: KEY_ID,
   });
 
@@ -860,6 +935,8 @@ test("runtime channel publish, serve, ETag 304, and protocol validation", async 
   );
   const sha = await sha256Hex(manifestBytes);
 
+  const signature = await signMessageHex(canonicalRuntimeMessage(1, 1, sha, manifestBytes.byteLength, SIGNED_AT));
+
   // Protocol mismatch rejected (p2 route vs protocol=1 body)
   assert.equal(
     (
@@ -870,7 +947,7 @@ test("runtime channel publish, serve, ETag 304, and protocol validation", async 
             Authorization: `Bearer ${env.MERGE_TOKEN}`,
             "X-Content-Sha256": sha,
             "X-Amphora-Updated-At": SIGNED_AT,
-            "X-Amphora-Signature": SIGNATURE,
+            "X-Amphora-Signature": signature,
             "X-Amphora-Key-Id": KEY_ID,
           },
           body: manifestBytes,
@@ -889,7 +966,7 @@ test("runtime channel publish, serve, ETag 304, and protocol validation", async 
         Authorization: `Bearer ${env.MERGE_TOKEN}`,
         "X-Content-Sha256": sha,
         "X-Amphora-Updated-At": SIGNED_AT,
-        "X-Amphora-Signature": SIGNATURE,
+        "X-Amphora-Signature": signature,
         "X-Amphora-Key-Id": KEY_ID,
       },
       body: manifestBytes,
@@ -917,7 +994,7 @@ test("runtime channel publish, serve, ETag 304, and protocol validation", async 
     sha256: sha,
     size: manifestBytes.byteLength,
     updatedAt: SIGNED_AT,
-    signature: SIGNATURE,
+    signature,
     keyId: KEY_ID,
   });
 
@@ -943,4 +1020,296 @@ test("runtime channel publish, serve, ETag 304, and protocol validation", async 
     ).status,
     503,
   );
+});
+
+test("verifyEd25519Signature matches scripts/test_signing.py RFC 8032 vector across key formats", async () => {
+  const knownSig =
+    "ba429708aca7cc6634b7838b92a76ae7cd7fdeeeb41f117a887e2d9ec329abfa" +
+    "7ff0be17423b716b08355d6cfe5c5b511bccf9491512fd9a52916a8f9bef660b";
+  const msg = canonicalPoolMessage(
+    BUCKET,
+    GAME_ID,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    1048576,
+    SIGNED_AT,
+  );
+  const spkiBytes = b64ToUint8(TEST_PUB_SPKI_B64);
+  const rawPubBytes = spkiBytes.subarray(12);
+  const rawPubHex = Array.from(rawPubBytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const rawPubB64 = btoa(String.fromCharCode(...rawPubBytes));
+  const pem = `-----BEGIN PUBLIC KEY-----\n${TEST_PUB_SPKI_B64}\n-----END PUBLIC KEY-----`;
+  const pemEscaped = pem.replaceAll("\n", "\\n");
+
+  for (const encoded of [TEST_PUB_SPKI_B64, pem, pemEscaped, rawPubHex, rawPubB64]) {
+    const res = await verifyEd25519Signature(
+      makeEnv(new MemoryR2(), { SIGNING_PUBLIC_KEYS: JSON.stringify({ [KEY_ID]: encoded }) }),
+      KEY_ID,
+      knownSig,
+      msg,
+    );
+    assert.deepEqual(res, { ok: true }, `failed for format ${encoded.slice(0, 24)}`);
+  }
+
+  // Single-key SIGNING_PUBLIC_KEY fallback
+  const singleRes = await verifyEd25519Signature(
+    makeEnv(new MemoryR2(), { SIGNING_PUBLIC_KEYS: undefined, SIGNING_PUBLIC_KEY: TEST_PUB_SPKI_B64 }),
+    KEY_ID,
+    knownSig,
+    msg,
+  );
+  assert.deepEqual(singleRes, { ok: true });
+});
+
+test("/internal/* rejects invalid, tampered, or untrusted Ed25519 signatures before writing to R2", async () => {
+  const r2 = new MemoryR2();
+  const env = makeEnv(r2);
+  const untrustedKeypair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+
+  // 1. Runtime channel: tampered signature, untrusted key, unknown keyId, unconfigured keys
+  const rtBytes = new TextEncoder().encode(
+    JSON.stringify({
+      format: 1,
+      protocol: 1,
+      id: "2026.12-m3.26",
+      updatedAt: SIGNED_AT,
+      runtime: {
+        name: "amphora-wine-good",
+        url: "https://github.com/amphora-build/amphora-engine/releases/download/v1/good.tar.xz",
+        sha256: "b".repeat(64),
+      },
+      components: ["wine", "fex"],
+    }),
+  );
+  const rtSha = await sha256Hex(rtBytes);
+  const rtValidSig = await signMessageHex(canonicalRuntimeMessage(1, 1, rtSha, rtBytes.byteLength, SIGNED_AT));
+  const rtUntrustedSig = await signMessageHex(
+    canonicalRuntimeMessage(1, 1, rtSha, rtBytes.byteLength, SIGNED_AT),
+    untrustedKeypair.privateKey,
+  );
+  const rtFlippedSig = (rtValidSig[0] === "0" ? "1" : "0") + rtValidSig.slice(1);
+
+  for (const [label, sig, keyId, targetEnv, expectedStatus] of [
+    ["tampered signature", rtFlippedSig, KEY_ID, env, 403],
+    ["untrusted keypair", rtUntrustedSig, KEY_ID, env, 403],
+    ["unknown keyId", rtValidSig, "unknown-key-id", env, 403],
+    ["unconfigured public keys", rtValidSig, KEY_ID, makeEnv(r2, { SIGNING_PUBLIC_KEYS: undefined }), 503],
+  ] as const) {
+    const rej = await handleRequest(
+      new Request("https://cache.test/internal/runtime/p1", {
+        method: "PUT",
+        headers: {
+          ...AUTH,
+          "X-Content-Sha256": rtSha,
+          "X-Amphora-Updated-At": SIGNED_AT,
+          "X-Amphora-Signature": sig,
+          "X-Amphora-Key-Id": keyId,
+        },
+        body: rtBytes,
+      }),
+      targetEnv,
+    );
+    assert.equal(rej.status, expectedStatus, `runtime: ${label}`);
+    assert.equal(r2.store.has("runtime/p1.json"), false, `runtime body must not be written on ${label}`);
+    assert.equal(r2.store.has("runtime/p1.meta.json"), false, `runtime meta must not be written on ${label}`);
+  }
+
+  // Valid runtime publish succeeds, then a tampered update must not poison live channel
+  assert.equal(
+    (
+      await handleRequest(
+        new Request("https://cache.test/internal/runtime/p1", {
+          method: "PUT",
+          headers: {
+            ...AUTH,
+            "X-Content-Sha256": rtSha,
+            "X-Amphora-Updated-At": SIGNED_AT,
+            "X-Amphora-Signature": rtValidSig,
+            "X-Amphora-Key-Id": KEY_ID,
+          },
+          body: rtBytes,
+        }),
+        env,
+      )
+    ).status,
+    200,
+  );
+  const evilRtBytes = new TextEncoder().encode(
+    JSON.stringify({
+      format: 1,
+      protocol: 1,
+      id: "2026.12-evil",
+      updatedAt: SIGNED_AT,
+      runtime: {
+        name: "evil",
+        url: "https://evil.example/evil.tar.xz",
+        sha256: "f".repeat(64),
+      },
+      components: [],
+    }),
+  );
+  const evilRtRes = await handleRequest(
+    new Request("https://cache.test/internal/runtime/p1", {
+      method: "PUT",
+      headers: {
+        ...AUTH,
+        "X-Amphora-Updated-At": SIGNED_AT,
+        "X-Amphora-Signature": rtValidSig, // valid signature for rtBytes, NOT evilRtBytes
+        "X-Amphora-Key-Id": KEY_ID,
+      },
+      body: evilRtBytes,
+    }),
+    env,
+  );
+  assert.equal(evilRtRes.status, 403);
+  assert.equal((await readJson<{ id: string }>(r2, "runtime/p1.meta.json")).id, "2026.12-m3.26");
+
+  // 2. Per-game fixes channel: tampered signature & untrusted keypair rejected before R2 write
+  const fixesBytes = new TextEncoder().encode(JSON.stringify({ format: 1, updatedAt: SIGNED_AT, fixes: [] }));
+  const fixesSha = await sha256Hex(fixesBytes);
+  const fixesUntrustedSig = await signMessageHex(
+    canonicalFixesMessage(1, fixesSha, fixesBytes.byteLength, SIGNED_AT),
+    untrustedKeypair.privateKey,
+  );
+  const fixesBad = await handleRequest(
+    new Request("https://cache.test/internal/fixes/v1", {
+      method: "PUT",
+      headers: {
+        ...AUTH,
+        "X-Content-Sha256": fixesSha,
+        "X-Amphora-Updated-At": SIGNED_AT,
+        "X-Amphora-Signature": fixesUntrustedSig,
+        "X-Amphora-Key-Id": KEY_ID,
+      },
+      body: fixesBytes,
+    }),
+    env,
+  );
+  assert.equal(fixesBad.status, 403);
+  assert.equal(r2.store.has("fixes/v1.json"), false);
+  assert.equal(r2.store.has("fixes/v1.meta.json"), false);
+
+  // 3. Pool PUT (both streaming and buffered paths) rejects invalid signature before writing .foz/meta/index
+  const foz = makeFakeFoz(55, 256);
+  const fozSha = await sha256Hex(foz);
+  const poolStreamBad = await putPool(env, foz, {
+    "Content-Length": String(foz.byteLength),
+    "X-Content-Sha256": fozSha,
+    "X-Amphora-Updated-At": SIGNED_AT,
+    "X-Amphora-Signature": DUMMY_SIGNATURE,
+    "X-Amphora-Key-Id": KEY_ID,
+  });
+  assert.equal(poolStreamBad.status, 403);
+  assert.equal(r2.store.has(`pool/foz/${BUCKET}/${GAME_ID}.foz`), false);
+  assert.equal(r2.store.has(`pool/foz/${BUCKET}/${GAME_ID}.meta.json`), false);
+  assert.equal(r2.store.has(`pool/foz/${BUCKET}/index.json`), false);
+
+  const poolBufferedBad = await putPool(env, foz, {
+    "X-Amphora-Updated-At": SIGNED_AT,
+    "X-Amphora-Signature": DUMMY_SIGNATURE,
+    "X-Amphora-Key-Id": KEY_ID,
+  });
+  assert.equal(poolBufferedBad.status, 403);
+  assert.equal(r2.store.has(`pool/foz/${BUCKET}/${GAME_ID}.foz`), false);
+});
+
+test("writePoolMeta retries on concurrent stale-etag index.json updates with zero dropped entries", async () => {
+  const indexKey = `pool/foz/${BUCKET}/index.json`;
+  let conditionalConflicts = 0;
+
+  // Barrier coordinates concurrent writers so they observe the exact same pre-write index.json state
+  // (first both see missing index.json, then four concurrent writers all see the same existing etag).
+  class ContendedR2 extends MemoryR2 {
+    barrierTarget = 0;
+    barrierArrived = 0;
+    barrierRelease: (() => void) | null = null;
+    barrierPromise: Promise<void> | null = null;
+    alwaysRejectIndexPut = false;
+
+    armBarrier(count: number) {
+      this.barrierTarget = count;
+      this.barrierArrived = 0;
+      this.barrierPromise = new Promise<void>((resolve) => {
+        this.barrierRelease = resolve;
+      });
+    }
+
+    override async get(key: string) {
+      const res = await super.get(key);
+      if (key === indexKey && this.barrierTarget > 0) {
+        this.barrierArrived++;
+        if (this.barrierArrived >= this.barrierTarget) {
+          this.barrierTarget = 0;
+          this.barrierRelease?.();
+        } else {
+          await this.barrierPromise;
+        }
+      }
+      return res;
+    }
+
+    override async put(
+      key: string,
+      value: Uint8Array | string | ArrayBuffer | ReadableStream<Uint8Array>,
+      opts?: {
+        sha256?: string;
+        customMetadata?: Record<string, string>;
+        httpMetadata?: Record<string, string>;
+        onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
+      },
+    ) {
+      if (key === indexKey && this.alwaysRejectIndexPut && opts?.onlyIf) {
+        conditionalConflicts++;
+        return null;
+      }
+      const res = await super.put(key, value, opts);
+      if (key === indexKey && res === null) {
+        conditionalConflicts++;
+      }
+      return res;
+    }
+  }
+
+  const r2 = new ContendedR2();
+  const env = makeEnv(r2);
+  const makeMeta = (idx: number): PoolMeta => ({
+    gameId: idx.toString(16).padStart(64, "0"),
+    bucket: BUCKET,
+    sha256: idx.toString(16).padStart(64, "a"),
+    size: 1000 + idx,
+    updatedAt: SIGNED_AT,
+    submissions: 1,
+    exeName: `Game${idx}.exe`,
+  });
+
+  // Phase 1: Creation race (two writers both read index.json === null and race on etagDoesNotMatch: "*")
+  r2.armBarrier(2);
+  await Promise.all([writePoolMeta(env, makeMeta(1)), writePoolMeta(env, makeMeta(2))]);
+  assert.ok(conditionalConflicts >= 1, "expected at least one creation-race CAS retry");
+
+  // Phase 2: Concurrent stale-etag update race (4 writers all read the same etag and race on etagMatches)
+  const conflictsBeforePhase2 = conditionalConflicts;
+  r2.armBarrier(4);
+  await Promise.all([
+    writePoolMeta(env, makeMeta(3)),
+    writePoolMeta(env, makeMeta(4)),
+    writePoolMeta(env, makeMeta(5)),
+    writePoolMeta(env, makeMeta(6)),
+  ]);
+  assert.ok(conditionalConflicts > conflictsBeforePhase2, "expected stale-etag CAS retries in phase 2");
+
+  const finalIndex = await readJson<StoredIndex>(r2, indexKey);
+  assert.equal(Object.keys(finalIndex.games).length, 6, "all 6 concurrent entries must be preserved");
+  for (let i = 1; i <= 6; i++) {
+    const id = i.toString(16).padStart(64, "0");
+    assert.equal(finalIndex.games[id]?.size, 1000 + i);
+  }
+
+  // Phase 3: Persistent conflict exhausts bounded retries -> PoolIndexConflictError / HTTP 409
+  r2.alwaysRejectIndexPut = true;
+  await assert.rejects(() => writePoolMeta(env, makeMeta(7)), PoolIndexConflictError);
+
+  const conflictRes = await putPool(env, makeFakeFoz(88, 128), {});
+  assert.equal(conflictRes.status, 409);
 });
