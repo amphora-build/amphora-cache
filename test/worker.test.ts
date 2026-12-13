@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   canonicalFixesMessage,
@@ -1312,4 +1313,26 @@ test("writePoolMeta retries on concurrent stale-etag index.json updates with zer
 
   const conflictRes = await putPool(env, makeFakeFoz(88, 128), {});
   assert.equal(conflictRes.status, 409);
+});
+
+test("wrangler.toml configures production SIGNING_PUBLIC_KEYS matching amphora-cache-2026-12", async () => {
+  const toml = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  const match = toml.match(/^SIGNING_PUBLIC_KEYS\s*=\s*'([^']+)'/m);
+  assert.ok(match, "SIGNING_PUBLIC_KEYS must be configured under [vars] in wrangler.toml");
+
+  const env = makeEnv(new MemoryR2(), { SIGNING_PUBLIC_KEYS: match[1] });
+  // Public signature vector from live /v1/runtime/p1.meta.json (2026.12-m3.24)
+  const verified = await verifyEd25519Signature(
+    env,
+    KEY_ID,
+    "170acdcc55e0396d679447d2587f1f42125c4b1c72f5dbb18bde1235bca5ab5dc2074e8679a23ccfe98ce30581558db009c195ba643d63f1d514eabd5cf43503",
+    canonicalRuntimeMessage(
+      1,
+      1,
+      "06847a6e19fa8b124278ef6fdc2541a7a317667f2325340de7ca2a7ae2dcca76",
+      956,
+      "2026-12-10T07:21:34Z",
+    ),
+  );
+  assert.deepEqual(verified, { ok: true });
 });
