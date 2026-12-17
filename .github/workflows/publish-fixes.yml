@@ -57,6 +57,9 @@ on:
   repository_dispatch:
     types: [publish-fixes]
 
+permissions:
+  contents: read
+
 concurrency:
   group: publish-fixes
   cancel-in-progress: false
@@ -66,27 +69,43 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Checkout fixes source
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repo || github.event.client_payload.source_repo || 'amphora-build/amphora' }}
-          ref: ${{ inputs.source_ref || github.event.client_payload.source_ref || 'main' }}
+          repository: ${{ github.event_name == 'workflow_call' && inputs.source_repo || 'amphora-build/amphora' }}
+          ref: ${{ github.event_name == 'workflow_call' && inputs.source_ref || 'main' }}
+          fetch-depth: ${{ github.event_name == 'workflow_call' && 1 || 50 }}
           path: source-repo
+          persist-credentials: false
+          submodules: false
 
-      - name: Run sync-fixes.py validation when present
+      - name: Checkout verified main commit
+        if: github.event_name != 'workflow_call'
+        env:
+          TARGET_REF: ${{ inputs.source_ref || github.event.client_payload.source_ref || '' }}
         run: |
-          if [ -f source-repo/tools/sync-fixes.py ]; then
-            python3 source-repo/tools/sync-fixes.py --check
+          set -euo pipefail
+          if [ -z "$TARGET_REF" ] || [ "$TARGET_REF" = "main" ]; then
+            exit 0
           fi
+          if [[ ! "$TARGET_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::source_ref must be 'main' or a 40-char commit SHA on main (got '$TARGET_REF')" >&2
+            exit 1
+          fi
+          git -C source-repo cat-file -e "${TARGET_REF}^{commit}"
+          git -C source-repo merge-base --is-ancestor "$TARGET_REF" HEAD
+          git -C source-repo checkout --detach "$TARGET_REF"
 
       - name: Publish fixes catalog
         uses: ./.github/actions/publish-fixes
         with:
-          fixes-dir: source-repo/${{ inputs.fixes_dir || github.event.client_payload.fixes_dir || 'fixes' }}
-          cache-url: ${{ inputs.cache_url || 'https://cache.amphora.build' }}
-          key-id: ${{ inputs.key_id || 'amphora-cache-2026-12' }}
+          fixes-dir: source-repo/${{ github.event_name == 'workflow_call' && inputs.fixes_dir || 'fixes' }}
+          cache-url: ${{ github.event_name == 'workflow_call' && inputs.cache_url || 'https://cache.amphora.build' }}
+          key-id: ${{ github.event_name == 'workflow_call' && inputs.key_id || 'amphora-cache-2026-12' }}
           signing-private-key: ${{ secrets.SIGNING_PRIVATE_KEY }}
           merge-token: ${{ secrets.MERGE_TOKEN }}
-          if-changed: ${{ (inputs.force || github.event.client_payload.force) && 'false' || 'true' }}
-          dry-run: ${{ (inputs.dry_run || github.event.client_payload.dry_run) && 'true' || 'false' }}
+          if-changed: ${{ (inputs.force == true || github.event.client_payload.force == true) && 'false' || 'true' }}
+          dry-run: ${{ (inputs.dry_run == true || github.event.client_payload.dry_run == true) && 'true' || 'false' }}

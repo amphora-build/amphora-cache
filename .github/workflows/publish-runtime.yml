@@ -73,6 +73,9 @@ on:
   repository_dispatch:
     types: [publish-runtime]
 
+permissions:
+  contents: read
+
 concurrency:
   group: publish-runtime
   cancel-in-progress: false
@@ -82,23 +85,45 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Checkout recipe source
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repo || github.event.client_payload.source_repo || 'amphora-build/amphora' }}
-          ref: ${{ inputs.source_ref || github.event.client_payload.source_ref || 'main' }}
+          repository: ${{ github.event_name == 'workflow_call' && inputs.source_repo || 'amphora-build/amphora' }}
+          ref: ${{ github.event_name == 'workflow_call' && inputs.source_ref || 'main' }}
+          fetch-depth: ${{ github.event_name == 'workflow_call' && 1 || 50 }}
           path: source-repo
+          persist-credentials: false
+          submodules: false
+
+      - name: Checkout verified main commit
+        if: github.event_name != 'workflow_call'
+        env:
+          TARGET_REF: ${{ inputs.source_ref || github.event.client_payload.source_ref || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET_REF" ] || [ "$TARGET_REF" = "main" ]; then
+            exit 0
+          fi
+          if [[ ! "$TARGET_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::source_ref must be 'main' or a 40-char commit SHA on main (got '$TARGET_REF')" >&2
+            exit 1
+          fi
+          git -C source-repo cat-file -e "${TARGET_REF}^{commit}"
+          git -C source-repo merge-base --is-ancestor "$TARGET_REF" HEAD
+          git -C source-repo checkout --detach "$TARGET_REF"
 
       - name: Publish runtime channel manifest
         uses: ./.github/actions/publish-runtime
         with:
-          recipe: source-repo/${{ inputs.recipe_path || github.event.client_payload.recipe_path || 'sdk/src/main/assets/amphora/recipe.json' }}
-          protocol: ${{ inputs.protocol || github.event.client_payload.protocol || 1 }}
-          notes: ${{ inputs.notes || github.event.client_payload.notes || '' }}
-          cache-url: ${{ inputs.cache_url || 'https://cache.amphora.build' }}
-          key-id: ${{ inputs.key_id || 'amphora-cache-2026-12' }}
+          recipe: source-repo/${{ github.event_name == 'workflow_call' && inputs.recipe_path || 'sdk/src/main/assets/amphora/recipe.json' }}
+          protocol: ${{ inputs.protocol || 1 }}
+          notes: ${{ inputs.notes || '' }}
+          cache-url: ${{ github.event_name == 'workflow_call' && inputs.cache_url || 'https://cache.amphora.build' }}
+          key-id: ${{ github.event_name == 'workflow_call' && inputs.key_id || 'amphora-cache-2026-12' }}
           signing-private-key: ${{ secrets.SIGNING_PRIVATE_KEY }}
           merge-token: ${{ secrets.MERGE_TOKEN }}
-          if-changed: ${{ (inputs.force || github.event.client_payload.force) && 'false' || 'true' }}
-          dry-run: ${{ (inputs.dry_run || github.event.client_payload.dry_run) && 'true' || 'false' }}
+          if-changed: ${{ (inputs.force == true || github.event.client_payload.force == true) && 'false' || 'true' }}
+          dry-run: ${{ (inputs.dry_run == true || github.event.client_payload.dry_run == true) && 'true' || 'false' }}
